@@ -15,16 +15,16 @@ servicos:
   - VPC Network Access Analyzer
   - VPC Traffic Mirroring
 criado-em: 2026-11-25
-atualizado-em: 2026-11-25
+atualizado-em: 2026-11-28
 revisoes: []           # ex.: [2026-08-30, 2026-09-13]
 tags: [sap-c02, vpc, networking, hybrid-networking, vpc-peering, transit-gateway, vpc-endpoints, privatelink, vpc-lattice, vpn, direct-connect, cloud-wan, ipam, flow-logs, network-inspection, troubleshooting, data-transfer-cost]
 ---
 
 # VPC
 
-> **Escopo:** <!-- TODO: fundamentos da VPC (CIDR, subnets, IGW, NAT, IPv6, security groups e NACLs), conectividade entre VPCs (VPC peering, Transit Gateway, Cloud WAN), acesso privado a serviços (VPC endpoints, PrivateLink), comunicação entre serviços (VPC Lattice), conectividade híbrida (Site-to-Site VPN, Client VPN, Direct Connect), observabilidade e troubleshooting (VPC Flow Logs, Reachability Analyzer, Network Access Analyzer, Traffic Mirroring), inspeção e egress centralizados e custos de transferência de dados. -->
+> **Escopo:** fundamentos da VPC (CIDR, subnets, IGW, NAT, IPv6, security groups e NACLs), conectividade entre VPCs (VPC peering, Transit Gateway, Cloud WAN), acesso privado a serviços (VPC endpoints, PrivateLink, VPC Lattice), conectividade híbrida (Site-to-Site VPN, Client VPN, Direct Connect), observabilidade e troubleshooting (VPC Flow Logs, Reachability Analyzer, Network Access Analyzer, Traffic Mirroring), inspeção e egress centralizados e custos de transferência de dados.
 >
-> **Por que cai na prova:** <!-- TODO -->
+> **Por que cai na prova:** rede é a base de quase todos os cenários da SAP-C02. A prova cobra a escolha da **conectividade** certa entre dezenas de VPCs e contas (peering, Transit Gateway, Cloud WAN, PrivateLink, VPC Lattice), o desenho de redes **híbridas resilientes** (Direct Connect com VPN de backup, BGP), a **inspeção centralizada** de tráfego, o **troubleshooting** (rotas, security groups, NACLs, flow logs) e a **otimização de custos** de transferência de dados (NAT Gateway, endpoints, tráfego entre AZs e Regions).
 
 ## Índice
 
@@ -681,25 +681,89 @@ Um Transit Gateway é **regional**. Para conectar redes em Regions diferentes, d
 
 ### Contexto: redes globais com várias regiões
 
-<!-- TODO: limites de gerenciar muitos Transit Gateways com peering -->
+O [Transit Gateway](#aws-transit-gateway) resolve muito bem a conectividade **dentro de uma Region**. Mas ele é um recurso **regional**. Uma empresa presente em várias Regions (us-east-1, eu-west-1, sa-east-1, ap-southeast-1) acaba com **um Transit Gateway por Region** ligados por [peering](#peering-inter-region-e-intra-region), e isso cria novos problemas:
+
+- **Rotas estáticas:** o peering entre Transit Gateways não propaga rotas. Cada CIDR de cada Region precisa ser configurado à mão nos outros.
+- **Malha de peerings:** com *N* Regions, são *N(N−1)/2* peerings para todos se falarem (4 Regions = 6 peerings; 10 Regions = 45).
+- **Segmentação repetida:** isolar produção de desenvolvimento exige route tables equivalentes **em cada** Transit Gateway, mantidas consistentes por scripts ou IaC.
+- **Visibilidade fragmentada:** cada Region é administrada separadamente.
+
+Uma empresa tradicional resolveria isso com uma **WAN** (*Wide Area Network*, a rede que interliga escritórios e data centers em cidades e países diferentes), contratada de uma operadora (MPLS) ou montada com SD-WAN. O **AWS Cloud WAN** é uma WAN **gerenciada pela AWS**, construída sobre o backbone global dela.
+
+![Diagrama Cloud WAN - Vários Transit Gateways com peering vs. Cloud WAN](./img/aws-cloud-wan/aws-cloud-wan-01.png)
 
 [↑ Índice](#índice)
 
 ### O que é o Cloud WAN
 
-<!-- TODO: core network, core network policy, segmentos, edge locations, attachments -->
+Componentes:
+
+- **Global network:** o "contêiner" de mais alto nível, gerenciado pelo **AWS Network Manager**. Ele também pode agrupar Transit Gateways existentes.
+- **Core network:** a rede gerenciada pela AWS dentro da global network. É ela que conecta as Regions.
+- **Core Network Edge (CNE):** um roteador regional, **gerenciado pela AWS**, criado em cada Region escolhida (é como um Transit Gateway que a AWS mantém por você). Os CNEs se conectam entre si automaticamente e trocam rotas por **BGP** (roteamento dinâmico, sem rotas estáticas entre Regions).
+- **Core network policy:** um documento **JSON**, **versionado**, que descreve a rede inteira: as Regions (edge locations), os ASNs, os segmentos, as regras de associação e o compartilhamento. Cada mudança gera uma nova versão, com um **change set** (o que vai mudar) para revisar antes de aplicar. É "rede como código".
+- **Segmentos:** **domínios de roteamento isolados e globais**, como "prod", "dev" e "shared". Equivalem às route tables do Transit Gateway, mas valem em **todas as Regions** de uma vez: prod em us-east-1 fala com prod em eu-west-1 e não fala com dev em nenhuma Region.
+- **Attachments:** o que se conecta à core network:
+  - **VPC**;
+  - **Site-to-Site VPN**;
+  - **Connect** (appliances de SD-WAN);
+  - **Direct Connect gateway**;
+  - **Transit Gateway route table** (via peering com um Transit Gateway existente).
+
+![Diagrama Cloud WAN - Segmentos globais e core network policy](./img/aws-cloud-wan/aws-cloud-wan-02.png)
+
+**Attachment policies (automação):** regras na policy que decidem **em qual segmento** cada attachment entra, com base em **tags** ou na conta. Exemplo: toda VPC com a tag `segment=prod` entra no segmento prod, com ou sem **aceitação manual**. O time de rede controla a policy, e os times de aplicação só marcam a tag.
+
+**Segment actions:**
+
+- **share:** compartilha rotas entre segmentos. Exemplo: "shared" (serviços comuns, DNS, ferramentas) é compartilhado com prod e dev, mas prod e dev continuam isolados entre si.
+- **Rotas estáticas** em um segmento, por exemplo para um blackhole ou para uma egress VPC.
+- **Service insertion** (*send-via* e *send-to*): força o tráfego a passar por **inspeção** (firewalls) sem montar rotas à mão.
+
+![Diagrama Cloud WAN - Service insertion com network function groups](./img/aws-cloud-wan/aws-cloud-wan-03.png)
+
+**Service insertion:**
+
+- **Network function group (NFG):** um grupo de attachments que contém os firewalls (VPCs de inspeção com Network Firewall ou appliances de terceiros), em cada Region.
+- **send-via:** o tráfego **entre dois segmentos** (ex: prod ↔ hybrid) passa pelo NFG. Vale nos dois sentidos e pode inspecionar em uma Region ou nas duas (*dual-hop*).
+- **send-to:** o tráfego de um segmento para a **internet** vai para o NFG (egress centralizado).
+- A VPC de inspeção precisa de **appliance mode** (o mesmo conceito do [Transit Gateway](#route-tables-e-segmentação)).
+
+**Custo:** por hora de cada **CNE**, por hora de cada **attachment** e por **GB processado** (semelhante ao Transit Gateway, com um valor por CNE).
 
 [↑ Índice](#índice)
 
 ### Cloud WAN vs. Transit Gateway
 
-<!-- TODO -->
+| | **Transit Gateway** | **Cloud WAN** |
+|---|---|---|
+| Escopo | **Regional** | **Global** (várias Regions em uma core network) |
+| Conexão entre Regions | Peering entre TGWs, com **rotas estáticas** | Automática entre CNEs, com **BGP dinâmico** |
+| Segmentação | Route tables **por TGW** (repetir em cada Region) | **Segmentos globais** definidos uma vez |
+| Configuração | APIs e console por recurso (ou IaC) | **Policy JSON** central e versionada, com change sets |
+| Automação de attachments | Associação e propagação manuais (ou via automação própria) | **Attachment policies** por tag |
+| Inspeção | Inspection VPC + appliance mode e rotas manuais | **Service insertion** (send-via / send-to) |
+| Custo | Menor para uma ou poucas Regions | Custo adicional dos CNEs |
+
+**Quando usar cada um:**
+
+- **Uma Region** (ou duas com pouca mudança): **Transit Gateway**, mais simples e barato.
+- **Várias Regions**, segmentação global, crescimento constante, integração de filiais com SD-WAN: **Cloud WAN**.
+- **Migração:** os dois convivem. Um Transit Gateway existente é ligado ao Cloud WAN por **peering** e **TGW route table attachments**, e as VPCs são movidas aos poucos.
 
 [↑ Índice](#índice)
 
 ### Dicas para a prova
 
-<!-- TODO -->
+- "Rede **global** em várias Regions, com segmentação (prod/dev) **consistente** e **gerenciamento central**" → **AWS Cloud WAN**.
+- "Evitar **rotas estáticas** e a malha de peering entre Transit Gateways de várias Regions" → **Cloud WAN** (roteamento dinâmico entre CNEs).
+- "Isolar ambientes em todas as Regions, com serviços compartilhados acessíveis a todos" → **segmentos** + segment action **share**.
+- "VPCs novas devem entrar no segmento certo **automaticamente**" → **attachment policies** baseadas em **tags**.
+- "Definir a rede **como código**, com revisão das mudanças antes de aplicar" → **core network policy** (JSON versionado, change sets).
+- "Inspecionar o tráfego entre segmentos ou para a internet em várias Regions, sem rotas manuais" → **service insertion** (**send-via** / **send-to**) com **network function groups**.
+- "Integrar filiais com **SD-WAN** em uma rede global" → **Connect attachment** no Cloud WAN.
+- "Já existem Transit Gateways e a empresa quer migrar para o Cloud WAN aos poucos" → **peering** TGW ↔ Cloud WAN + **TGW route table attachment**.
+- "Uma única Region, menor custo" → **Transit Gateway** (o Cloud WAN não se justifica).
 
 [↑ Índice](#índice)
 
@@ -1654,27 +1718,89 @@ Outros serviços que usam flow logs:
 
 ## Diagnóstico de rede: Reachability Analyzer, Network Access Analyzer e Traffic Mirroring
 
+Os [VPC Flow Logs](#vpc-flow-logs) mostram o tráfego que **aconteceu**. Muitas vezes, porém, a pergunta é outra:
+
+- "Por que a instância A **não consegue** falar com o banco B?"
+- "**Existe** algum caminho da internet até os servidores de cartão de crédito?"
+- "Preciso ver o **conteúdo** dos pacotes para investigar um ataque."
+
+A AWS tem uma ferramenta para cada uma delas.
+
 ### Reachability Analyzer
 
-<!-- TODO: análise de caminho entre origem e destino, sem enviar pacotes -->
+O **VPC Reachability Analyzer** responde: **"a origem X alcança o destino Y?"** E, se não alcança, **onde** o caminho quebra.
+
+![Diagrama Diagnóstico de rede - Reachability Analyzer](./img/network-diagnostics/network-diagnostics-01.png)
+
+- **Como funciona:** você informa a **origem** e o **destino** (instâncias, ENIs, Internet Gateway, VPC endpoints, peering, Transit Gateway, VPN gateway, load balancers ou um IP), o **protocolo** e a **porta**. Ele cria um **modelo da configuração** da rede (rotas, security groups, NACLs, gateways) e calcula se existe caminho.
+- **Nenhum pacote é enviado.** É uma **análise estática**: funciona mesmo com as instâncias desligadas e sem gerar tráfego de teste.
+- **Resultado:**
+  - **Reachable:** mostra o caminho **salto a salto** (SG de saída → route table → NACL → peering → NACL → SG de entrada);
+  - **Not reachable:** aponta o **componente exato** que bloqueia, com um *explanation code* (ex: "o security group sg-0db não permite entrada TCP 5432 desta origem").
+- **Multi-conta:** analisa caminhos entre contas da **AWS Organizations** (a partir da conta de gerenciamento ou de um administrador delegado).
+- **Uso típico:**
+  - troubleshooting ("por que não conecta?");
+  - **validar uma mudança** antes ou depois de aplicar (ex: em um pipeline de IaC);
+  - provar que dois ambientes **não** se alcançam.
+- **Custo:** cobrança **por análise**.
 
 [↑ Índice](#índice)
 
 ### Network Access Analyzer
 
-<!-- TODO: encontrar acessos de rede não intencionais -->
+O **Network Access Analyzer** responde a uma pergunta diferente: **"quais caminhos de rede violam esta regra?"**, olhando a rede **inteira**, e não um único par origem/destino.
+
+![Diagrama Diagnóstico de rede - Network Access Analyzer](./img/network-diagnostics/network-diagnostics-02.png)
+
+- **Network Access Scope:** você descreve, em JSON, um tipo de acesso que **não deveria existir**:
+  - **MatchPaths:** origem, destino e tipo de recurso no caminho (ex: da **internet** até recursos com a tag `data=pci`);
+  - **ExcludePaths:** caminhos aceitáveis (ex: os que passam por um **load balancer**).
+  - A AWS oferece **escopos prontos** (ex: todo acesso a partir de um Internet Gateway), e você pode criar os seus.
+- **Findings:** cada caminho encontrado que corresponde ao escopo vira um finding, com os detalhes do caminho (IGW → subnet → instância, porta aberta).
+- **Como o Reachability Analyzer**, ele analisa a **configuração** e não envia pacotes.
+- **Uso típico:** **compliance e segmentação**. Exemplos:
+  - provar ao auditor que o ambiente de cartões (**PCI**) não é alcançável pela internet nem pelo ambiente de desenvolvimento;
+  - verificar periodicamente que "**só** o ALB recebe tráfego da internet";
+  - verificar que "**produção** não fala com **desenvolvimento**".
+
+| | **Reachability Analyzer** | **Network Access Analyzer** |
+|---|---|---|
+| Pergunta | "A alcança B? Se não, por quê?" | "Quais caminhos violam esta regra?" |
+| Escopo | **Um par** origem/destino | A rede **inteira** (contas, VPCs) |
+| Uso principal | **Troubleshooting** de conectividade | **Auditoria**, compliance, segmentação |
 
 [↑ Índice](#índice)
 
 ### Traffic Mirroring
 
-<!-- TODO: cópia de pacotes de ENIs para IDS/IPS e análise -->
+Às vezes não basta saber **quem** falou com **quem** (flow logs): é preciso ver **o que** foi dito, ou seja, o **conteúdo** dos pacotes. Ferramentas de **IDS/IPS** (*Intrusion Detection/Prevention System*, que procuram assinaturas de ataques no tráfego), como Suricata e Zeek, precisam dos pacotes inteiros. Em um data center, isso é feito com uma porta "espelho" no switch. Na VPC, a ferramenta é o **Traffic Mirroring**.
+
+![Diagrama Diagnóstico de rede - Traffic Mirroring](./img/network-diagnostics/network-diagnostics-03.png)
+
+- **Mirror source:** a **ENI** cujo tráfego será copiado (de instâncias **Nitro**).
+- **Mirror filter:** regras que escolhem o que copiar (direção, protocolo, portas, CIDRs). Exemplo: copiar só a entrada TCP 80/443.
+- **Mirror target:** para onde vão as cópias:
+  - outra **ENI**;
+  - um **Network Load Balancer** (para distribuir entre vários appliances de análise);
+  - um **Gateway Load Balancer endpoint**.
+  - O destino pode estar em outra VPC ou conta (via peering ou Transit Gateway).
+- **Mirror session:** liga origem, filtro e destino. Permite **truncar** os pacotes (copiar só os primeiros bytes) para reduzir volume.
+- As cópias viajam encapsuladas em **VXLAN** (UDP **4789**). O tráfego original **não é afetado**: o espelhamento fica **fora do caminho**, sem adicionar latência à aplicação.
+- **Custo:** por hora de cada ENI de origem com sessão ativa, mais o tráfego gerado pelas cópias.
+
+> **Obs:** Traffic Mirroring é **passivo** (detecção). Para **bloquear** tráfego em linha (prevenção), o tráfego precisa **passar** por um firewall: [Network Firewall ou Gateway Load Balancer](#inspeção-e-egress-centralizados).
 
 [↑ Índice](#índice)
 
 ### Dicas para a prova
 
-<!-- TODO -->
+- "Descobrir **por que** a instância A não alcança o recurso B, **sem gerar tráfego**" → **VPC Reachability Analyzer**.
+- "Validar automaticamente que uma mudança de rede manteve (ou bloqueou) a conectividade" → **Reachability Analyzer** no pipeline.
+- "Provar que recursos sensíveis **não são acessíveis pela internet**" ou "identificar acessos de rede **não intencionais** em todas as VPCs" → **Network Access Analyzer**.
+- "Auditoria de **segmentação** (PCI, prod × dev)" → **Network Access Analyzer** com Network Access Scopes.
+- "Inspecionar o **conteúdo** dos pacotes com IDS de terceiros, sem afetar o tráfego" → **Traffic Mirroring** (destino NLB ou GWLB endpoint).
+- "Bloquear tráfego malicioso **em linha**" → **AWS Network Firewall** ou **GWLB** com appliances, não Traffic Mirroring.
+- "Saber **quem** falou com **quem** (metadados)" → **VPC Flow Logs**. "**O que** foi dito (conteúdo)" → **Traffic Mirroring**.
 
 [↑ Índice](#índice)
 
@@ -1682,25 +1808,78 @@ Outros serviços que usam flow logs:
 
 ### Contexto: inspecionar tráfego em várias VPCs
 
-<!-- TODO -->
+Security groups e NACLs filtram por **IP e porta**: "permitir TCP 443 de qualquer lugar". Eles não olham o **conteúdo**, então não percebem, por exemplo:
+
+- um ataque escondido dentro de uma requisição HTTPS permitida;
+- uma instância comprometida enviando dados para `malicioso.example.com` na porta 443;
+- tráfego de um protocolo proibido usando uma porta liberada.
+
+Para isso existem os **firewalls de nova geração** e os **IPS** (*Intrusion Prevention System*), que inspecionam o tráfego e **bloqueiam em linha**. Na AWS, as opções são o [AWS Network Firewall](security.md#aws-network-firewall) (gerenciado) ou **appliances de terceiros** (Palo Alto, Fortinet, Check Point) atrás de um **Gateway Load Balancer**.
+
+O desafio não é ter um firewall, e sim **onde colocá-lo** quando a empresa tem dezenas de VPCs. Antes, dois termos:
+
+![Diagrama Inspeção - Tráfego norte-sul, leste-oeste e híbrido](./img/network-inspection/network-inspection-01.png)
+
+- **Norte-sul:** tráfego que **entra ou sai** da AWS pela internet (usuários acessando a aplicação, servidores chamando APIs externas).
+- **Leste-oeste:** tráfego **interno**, entre VPCs ou entre ambientes (ex: desenvolvimento tentando acessar produção).
+- **Híbrido:** tráfego com o data center, que recebe o tratamento de um dos dois, conforme a política da empresa.
+
+O objetivo usual é inspecionar tudo **em um ponto central**, com regras únicas, em vez de manter um firewall em cada VPC.
 
 [↑ Índice](#índice)
 
 ### Inspection VPC com Transit Gateway
 
-<!-- TODO: appliance mode, tráfego leste-oeste e norte-sul -->
+O desenho clássico usa o [Transit Gateway](#aws-transit-gateway) como hub e uma **inspection VPC** dedicada aos firewalls:
+
+![Diagrama Inspeção - Inspection VPC com Transit Gateway e appliance mode](./img/network-inspection/network-inspection-02.png)
+
+1. As VPCs de aplicação (**spokes**) ficam associadas a uma route table do Transit Gateway com uma única rota: `0.0.0.0/0 → attachment da inspection VPC`. Todo tráfego que sai delas vai para a inspeção.
+2. Na inspection VPC, a subnet do attachment do TGW envia o tráfego para o **firewall endpoint** (Network Firewall) ou para o **GWLB endpoint** (appliances).
+3. Depois de inspecionado, o tráfego volta para o Transit Gateway, que usa a **route table da inspection VPC** (com as rotas de cada spoke) para entregá-lo ao destino final.
+
+Isso cobre **leste-oeste** (VPC A → inspeção → VPC B), **híbrido** (VPN/DX → inspeção → VPC) e, combinado com uma egress VPC, **norte-sul**.
+
+**Appliance mode: o detalhe que mais cai na prova**
+
+- Firewalls são **stateful**: eles precisam ver **os dois sentidos** de uma conexão (ida e volta) para aceitá-la.
+- O Transit Gateway, por padrão, tenta manter o tráfego **na mesma AZ de origem**. Se a VPC A está na AZ a e a VPC B na AZ b, a ida pode ser inspecionada pelo firewall da AZ a e a volta pelo firewall da AZ b. O firewall da AZ b recebe uma "resposta" de uma conexão que nunca viu e **descarta** o pacote.
+- **Appliance mode**, ligado **no attachment da inspection VPC**, faz o Transit Gateway escolher **uma AZ por fluxo** e usá-la nos dois sentidos (**roteamento simétrico**).
+
+**Novidade (2025):** o **Network Firewall** pode ser anexado **diretamente** ao Transit Gateway, como um attachment próprio. Isso elimina a inspection VPC, as subnets e as rotas dela, e o appliance mode fica sempre ligado. Para appliances de terceiros, a inspection VPC com GWLB continua sendo o caminho.
 
 [↑ Índice](#índice)
 
 ### Gateway Load Balancer e appliances de terceiros
 
-<!-- TODO: GENEVE, GWLB endpoints -->
+Muitas empresas já usam firewalls de um fabricante (Palo Alto, Fortinet, Check Point) e querem as mesmas regras na AWS. Rodar esses appliances em EC2 traz desafios: **escalar** horizontalmente, **distribuir** o tráfego entre eles, **detectar** os que falharam e manter cada conexão sempre no mesmo appliance. O **Gateway Load Balancer** (GWLB) resolve isso:
+
+![Diagrama Inspeção - Gateway Load Balancer, GWLB endpoints e ingress routing](./img/network-inspection/network-inspection-03.png)
+
+- **Camada 3:** recebe **todos** os pacotes IP (qualquer protocolo e porta), não só HTTP ou TCP.
+- **Transparente** (*bump-in-the-wire*): não altera IPs de origem e destino. Os pacotes vão aos appliances encapsulados em **GENEVE** (UDP **6081**), um protocolo de túnel que os appliances compatíveis entendem.
+- **Health checks** e **stickiness** por fluxo: cada conexão vai sempre para o mesmo appliance, e os appliances com falha saem do pool.
+- **GWLB endpoint:** um **VPC endpoint** (via [PrivateLink](#aws-privatelink-vpc-endpoint-services)) criado na VPC que será protegida. O GWLB e os appliances podem ficar em **outra VPC ou conta** (ex: conta de segurança). As **route tables** apontam para o GWLB endpoint para forçar o tráfego pela inspeção.
+- **Ingress routing** (*edge association*): uma **route table associada ao Internet Gateway**. Ela faz até o tráfego que **entra** da internet passar pelo GWLB endpoint antes de chegar à aplicação. Por exemplo, a rota `10.0.2.0/24 → gwlbe` no IGW manda o tráfego destinado à subnet da aplicação para a inspeção.
+
+O GWLB pode ser usado tanto **distribuído** (um GWLB endpoint em cada VPC, com ingress routing) quanto **centralizado** (GWLB endpoints na inspection VPC do Transit Gateway).
 
 [↑ Índice](#índice)
 
 ### AWS Network Firewall: modelos de implantação
 
-<!-- TODO: distribuído vs. centralizado -->
+O **AWS Network Firewall** é o firewall gerenciado da AWS: stateful, com IPS (regras compatíveis com **Suricata**), filtro de **domínios** (pelo SNI do TLS ou pelo host HTTP) e escala automática. Os detalhes de regras e políticas estão em [AWS Network Firewall](security.md#aws-network-firewall). Aqui o foco é **onde colocá-lo**:
+
+![Diagrama Inspeção - Network Firewall distribuído, centralizado e anexado ao TGW](./img/network-inspection/network-inspection-04.png)
+
+| Modelo | Como funciona | Quando usar |
+|---|---|---|
+| **Distribuído** | Um firewall (endpoints em subnets dedicadas) **em cada VPC**, com rotas e ingress routing no IGW | Poucas VPCs, VPCs com internet própria, isolamento máximo por VPC. Não cobre leste-oeste entre VPCs |
+| **Centralizado** (inspection VPC) | Firewall em uma inspection VPC ligada ao **Transit Gateway**, com **appliance mode** | Muitas VPCs, inspeção de leste-oeste, norte-sul e híbrido em um só lugar |
+| **TGW-attached** (2025) | Firewall anexado **diretamente** ao Transit Gateway | Mesmo caso do centralizado, com menos infraestrutura para manter (sem inspection VPC) |
+| **Combinado** | Distribuído para o **ingress** da internet de cada aplicação + centralizado para **egress** e leste-oeste | Ambientes grandes com requisitos diferentes por tipo de tráfego |
+
+Para aplicar as mesmas políticas de firewall em **todas as contas** da organização, use o **AWS Firewall Manager**.
 
 > **Ver também:** [AWS Network Firewall](security.md#aws-network-firewall).
 
@@ -1708,13 +1887,41 @@ Outros serviços que usam flow logs:
 
 ### Egress VPC: NAT Gateway centralizado
 
-<!-- TODO: custo vs. NAT por VPC -->
+Cada VPC com instâncias privadas precisa de NAT Gateways para sair para a internet, idealmente **um por AZ**. Com dezenas de VPCs, isso significa dezenas de NAT Gateways, cada um com custo **por hora**. A **egress VPC** centraliza a saída (ver também [Transit Gateway: RAM e multi-conta](#compartilhamento-via-ram-e-arquiteturas-multi-conta)):
+
+![Diagrama Inspeção - Egress VPC com firewall e NAT Gateway centralizados](./img/network-inspection/network-inspection-05.png)
+
+- As VPCs de aplicação **não têm** IGW nem NAT. Elas têm uma rota `0.0.0.0/0 → Transit Gateway`.
+- O Transit Gateway envia o tráfego para a **egress VPC**, que tem (opcionalmente) um **firewall** para filtrar domínios de saída, os **NAT Gateways** (um por AZ) e o **IGW**.
+- Uma rota **blackhole** na route table do Transit Gateway impede que as VPCs usem a egress VPC para falar entre si.
+- **Benefícios:**
+  - menos NAT Gateways;
+  - um **único ponto de controle** da saída (filtro de domínios, logs, IPs de saída conhecidos, úteis para allowlists de parceiros);
+  - VPCs de aplicação sem acesso direto à internet.
+
+**Custo: centralizar sempre compensa? Não necessariamente:**
+
+| | NAT em cada VPC | Egress VPC centralizada |
+|---|---|---|
+| Custo por hora | 1 NAT por AZ **por VPC** (30 VPCs × 2 AZs = 60 NATs) | 1 NAT por AZ **no total** |
+| Custo por GB | Processamento do NAT | Processamento do NAT **+ processamento do Transit Gateway** + attachments |
+| Compensa quando | Poucas VPCs com **muito** tráfego de saída | **Muitas** VPCs com tráfego moderado |
+
+> **Obs:** o NAT Gateway e o IGW **não atendem** tráfego que chega por VPN, Direct Connect ou peering ([edge-to-edge](#acesso-à-internet-e-alta-disponibilidade)). Mas o tráfego que chega pelo **attachment do Transit Gateway** é atendido normalmente. É isso que torna a egress VPC possível.
 
 [↑ Índice](#índice)
 
 ### Dicas para a prova
 
-<!-- TODO -->
+- "Inspecionar o tráfego **entre VPCs** (leste-oeste) e com o on-premises em um ponto central" → **inspection VPC** + **Transit Gateway** (ou Network Firewall **anexado ao TGW**).
+- "Firewall stateful centralizado descarta pacotes de resposta / conexões falham de forma intermitente entre AZs" → habilitar **appliance mode** no attachment da inspection VPC.
+- "Usar firewalls de **terceiros** (Palo Alto, Fortinet) com escala automática e alta disponibilidade" → **Gateway Load Balancer** + **GWLB endpoints** (GENEVE, UDP 6081).
+- "Inspecionar o tráfego que **entra** da internet antes de chegar à aplicação" → **ingress routing**: route table associada ao **IGW** apontando para o firewall ou GWLB endpoint.
+- "Firewall gerenciado com IPS (regras Suricata) e filtro de **domínios** de saída" → **AWS Network Firewall**.
+- "Aplicar as mesmas regras de firewall em todas as contas" → **AWS Firewall Manager**.
+- "Reduzir o número de NAT Gateways em dezenas de VPCs" → **egress VPC** centralizada com Transit Gateway (+ blackhole para isolar os spokes).
+- "Controlar e registrar **toda** a saída para a internet, com IPs de saída fixos" → **egress VPC** (com Network Firewall).
+- "Ver o conteúdo do tráfego sem bloqueá-lo (detecção)" → **Traffic Mirroring**. "Bloquear em linha (prevenção)" → **Network Firewall** ou **GWLB**.
 
 [↑ Índice](#índice)
 
@@ -1722,31 +1929,115 @@ Outros serviços que usam flow logs:
 
 ### Como a AWS cobra o tráfego de rede
 
-<!-- TODO: entrada gratuita, mesma AZ, entre AZs, entre regiões, para a internet, IP privado vs. público -->
+O tráfego de rede é uma das linhas mais **difíceis de prever** na conta da AWS: ele não aparece em um recurso só, e sim em cobranças espalhadas por **EC2 – Data Transfer**, NAT Gateway, Transit Gateway, endpoints e load balancers. A prova cobra a **lógica** das cobranças, e não os valores exatos. Os valores abaixo são aproximados, de **us-east-1**, e servem para comparar opções.
+
+![Diagrama Custos - Mapa de cobranças de transferência de dados](./img/data-transfer-cost/data-transfer-cost-01.png)
+
+| Tipo de tráfego | Custo aproximado | Observação |
+|---|---|---|
+| **Entrada** da internet para a AWS | **Grátis** | Vale para quase todos os serviços |
+| Mesma AZ, **IP privado** | **Grátis** | Compare AZs entre contas pelo **AZ ID** (`use1-az1`) |
+| Mesma AZ, **IP público ou Elastic IP** | ~US$ 0,01/GB em cada sentido | Usar o IP público dentro da Region é cobrado como tráfego entre AZs |
+| **Entre AZs** (mesma Region) | ~US$ 0,01/GB **em cada sentido** (0,02 no total) | Inclui tráfego entre AZs via VPC peering |
+| **Entre Regions** | ~US$ 0,02/GB (varia por par de Regions) | Cobrado na **saída** da Region de origem |
+| **Saída para a internet** | ~US$ 0,09/GB, com desconto por volume | A mais cara. Os primeiros 100 GB/mês são gratuitos |
+| Saída pelo **Direct Connect** | ~US$ 0,02/GB (varia por location) | Bem mais barata que a internet |
+| Saída pela **Site-to-Site VPN** | Preço de **internet** | + hora da conexão VPN |
+
+**Além do tráfego**, alguns componentes cobram **processamento por GB** que passa por eles:
+
+- NAT Gateway ~US$ 0,045/GB;
+- Transit Gateway ~US$ 0,02/GB;
+- interface endpoint ~US$ 0,01/GB;
+- load balancers por LCU;
+- Network Firewall por GB.
+
+Também há o custo de **endereços IPv4 públicos** (~US$ 0,005/h por IP, inclusive os associados a instâncias).
+
+**Princípios para reduzir o custo:**
+
+- **Manter o tráfego na mesma AZ** quando possível (ex: aplicação e cache na mesma AZ), sem abrir mão da alta disponibilidade.
+- **Usar IPs privados** dentro da AWS, nunca IPs públicos entre recursos da mesma Region.
+- Evitar caminhos com **processamento** desnecessário (NAT e Transit Gateway) para tráfego de alto volume.
+- **CloudFront** para conteúdo para a internet: a transferência da origem AWS para o CloudFront é **gratuita**, e a saída do CloudFront costuma ser mais barata que a saída direta.
+- **Comprimir** e reduzir a replicação entre Regions ao que for necessário.
 
 [↑ Índice](#índice)
 
 ### NAT Gateway vs. VPC endpoints
 
-<!-- TODO: custo por GB processado, gateway endpoints gratuitos para S3 e DynamoDB -->
+Um erro comum e caro: instâncias em subnets privadas acessando **S3** ou **DynamoDB** pelo **NAT Gateway**. Cada GB paga o processamento do NAT, mesmo sem nunca sair da AWS.
+
+![Diagrama Custos - NAT Gateway vs. gateway endpoint vs. interface endpoint](./img/data-transfer-cost/data-transfer-cost-02.png)
+
+| Caminho | Custo | Exemplo: 10 TB/mês |
+|---|---|---|
+| **NAT Gateway** | ~US$ 0,045/h + **US$ 0,045/GB** | ≈ US$ 460 + horas |
+| **Gateway endpoint** (S3 e DynamoDB) | **Grátis** | US$ 0 |
+| **Interface endpoint** (demais serviços, ou S3 de on-premises) | ~US$ 0,01/h por AZ + **US$ 0,01/GB** | ≈ US$ 100 + horas |
+
+- **S3 e DynamoDB na mesma Region:** sempre **gateway endpoint**. É gratuito e só exige uma rota.
+- **Outros serviços** com muito tráfego (ECR, CloudWatch Logs, SQS, KMS): **interface endpoints** custam menos por GB que o NAT. Com pouco tráfego, a **hora** dos endpoints (em cada AZ e em cada VPC) pode custar mais que o NAT. Nesse caso, considere [endpoints centralizados](#acesso-cross-region-e-on-premises).
+- **Como descobrir o que passa pelo NAT:** [flow logs do NAT Gateway](#arquiteturas-de-análise) com `pkt-dst-aws-service`.
 
 [↑ Índice](#índice)
 
 ### VPC Peering vs. Transit Gateway vs. PrivateLink
 
-<!-- TODO: custo por attachment e por GB -->
+| | **VPC Peering** | **Transit Gateway** | **PrivateLink** (interface endpoint) |
+|---|---|---|---|
+| Custo fixo | **Nenhum** | Por **attachment**/hora (~US$ 0,05) | Por **endpoint**/hora por AZ (~US$ 0,01) + NLB do provider |
+| Custo por GB | Só o de transferência: **grátis na mesma AZ**, ~US$ 0,01/GB em cada sentido entre AZs | **~US$ 0,02/GB processado** + transferência | ~US$ 0,01/GB processado + transferência |
+| Entre Regions | Taxa entre Regions | Peering de TGW: taxa entre Regions + processamento | Taxa entre Regions (PrivateLink cross-region) |
+
+**Exemplo** (do [comparativo de peering](#custo-desempenho-e-limites)): duas VPCs trocando **10 TB/mês**:
+
+- **Transit Gateway:** ≈ US$ 200 de processamento + US$ 72 de dois attachments ≈ **US$ 270/mês**;
+- **Peering na mesma AZ:** **US$ 0**;
+- **Peering entre AZs:** ≈ US$ 200.
+
+**Conclusões:**
+
+- Para **pares de VPCs com muito tráfego**, o **peering** é o mais barato, mesmo quando todas as outras VPCs usam Transit Gateway.
+- O **Transit Gateway** cobra pela **simplicidade**: ele vale a pena com muitas VPCs ou com conexões híbridas.
+- O **PrivateLink** se paga quando expõe **um serviço** a muitos consumidores (sem conectar redes inteiras) ou quando os CIDRs se sobrepõem.
+- **VPC Sharing** (subnets compartilhadas via RAM) tem custo de rede **zero** entre as contas, porque todas usam a mesma VPC.
 
 [↑ Índice](#índice)
 
 ### Direct Connect vs. VPN vs. internet
 
-<!-- TODO: data transfer out mais barato via DX -->
+Para o tráfego entre o data center e a AWS, a **saída** da AWS (DTO, *data transfer out*) é o que mais pesa:
+
+| | **Internet** | **Site-to-Site VPN** | **Direct Connect** |
+|---|---|---|---|
+| Custo fixo | — | ~US$ 0,05/h por conexão | **Porta por hora** (ex: 1 Gbps dedicado ~US$ 0,30/h) + operadora/parceiro |
+| Saída da AWS (por GB) | ~US$ 0,09 | ~US$ 0,09 (preço de internet) | **~US$ 0,02** (varia por location) |
+| Entrada na AWS | Grátis | Grátis | Grátis |
+
+**Exemplo:** **50 TB/mês** saindo da AWS para o data center:
+
+- **Internet ou VPN:** ≈ 50.000 GB × US$ 0,09 (com desconto por volume, ~US$ 0,085 médio) ≈ **US$ 4.300/mês**;
+- **Direct Connect:** ≈ 50.000 × US$ 0,02 = **US$ 1.000/mês** + porta (~US$ 220/mês) + circuito da operadora.
+
+Com volumes altos, o Direct Connect costuma **se pagar só pela economia de transferência**, além de trazer latência estável. Com pouco volume, a VPN é mais barata.
+
+> **Obs:** o fluxo de **dados para a AWS** (migrações, backups enviados) é gratuito em qualquer caminho. Por isso, em migrações, o que pesa é o **tempo** de transferência (banda) e não o custo por GB. Grandes volumes únicos podem ir por **Snowball** em vez de rede.
 
 [↑ Índice](#índice)
 
 ### Dicas para a prova
 
-<!-- TODO -->
+- "Conta de **NAT Gateway** alta; instâncias privadas acessam muito o **S3/DynamoDB**" → **gateway endpoint** (gratuito).
+- "Muito tráfego de instâncias privadas para **ECR, CloudWatch Logs, SQS**" → **interface endpoints** (mais baratos por GB que o NAT).
+- "Custo alto de tráfego **entre AZs**" → colocar os componentes que mais conversam na **mesma AZ** (ex: réplicas de leitura, caches), ou usar serviços que não cobram entre AZs.
+- "Instâncias se comunicam pelo **IP público/Elastic IP** dentro da mesma Region" → usar o **IP privado** (o IP público é cobrado mesmo na mesma AZ).
+- "Duas VPCs com **muito tráfego** entre si, ligadas ao Transit Gateway" → **VPC peering** direto entre elas (sem processamento do TGW).
+- "Contas por camada (app e banco) precisam conversar com **o menor custo**" → **VPC Sharing** (mesma VPC) ou peering na mesma AZ.
+- "Grande volume de **saída** da AWS para o data center todos os meses" → **Direct Connect** (DTO mais barato que a internet).
+- "Reduzir o custo de entregar conteúdo para usuários na internet" → **CloudFront** (origem AWS → CloudFront é gratuito).
+- "Replicação entre Regions encarecendo a conta" → replicar só o necessário (filtros na replicação do S3, compressão).
+- "Dezenas de VPCs, cada uma com NAT Gateways ociosos" → **egress VPC** centralizada (avaliando o processamento do TGW).
 
 [↑ Índice](#índice)
 
@@ -1786,7 +2077,9 @@ Resumo das comparações que mais aparecem nas questões. Os detalhes estão nas
 | Várias contas usando um Transit Gateway central / saída para a internet centralizada | [RAM e egress VPC](#compartilhamento-via-ram-e-arquiteturas-multi-conta) |
 | Data center com Direct Connect, VPN de backup, VPN acima de 1,25 Gbps | [Direct Connect Gateway, VPN com ECMP](#integração-com-direct-connect-e-vpn) |
 | Conectar Transit Gateways de Regions diferentes | [Peering de Transit Gateways](#peering-inter-region-e-intra-region) |
-| <!-- TODO: Cloud WAN --> | |
+| Rede global em várias Regions, com segmentação consistente e gestão central | **AWS Cloud WAN** (core network policy, segmentos) |
+| VPCs novas entram no segmento certo automaticamente | Cloud WAN **attachment policies** por tag |
+| Inspeção entre segmentos ou para a internet em várias Regions | Cloud WAN **service insertion** (send-via / send-to) |
 
 [↑ Índice](#índice)
 
@@ -1844,6 +2137,16 @@ Resumo das comparações que mais aparecem nas questões. Os detalhes estão nas
 | Analisar flow logs históricos com baixo custo | Flow logs no **S3** (Parquet, partições) + **Athena** |
 | Alertar sobre conexões rejeitadas / top talkers | CloudWatch Logs + **metric filter/alarme** / **Contributor Insights** |
 | Descobrir quem gera o custo do NAT Gateway | Flow logs do NAT com **pkt-srcaddr/pkt-dstaddr** |
-| <!-- TODO: diagnóstico, inspeção e custos --> | |
+| Por que A não alcança B, sem gerar tráfego | **Reachability Analyzer** |
+| Provar que recursos sensíveis não são acessíveis pela internet (auditoria) | **Network Access Analyzer** |
+| Inspecionar o conteúdo dos pacotes com IDS, sem afetar o tráfego | **Traffic Mirroring** |
+| Inspeção centralizada leste-oeste e híbrida | **Inspection VPC + TGW** (appliance mode) ou Network Firewall anexado ao TGW |
+| Firewall stateful centralizado descarta respostas entre AZs | **Appliance mode** no attachment da inspection VPC |
+| Appliances de terceiros com escala e alta disponibilidade | **Gateway Load Balancer** + GWLB endpoints |
+| Inspecionar o tráfego que entra da internet | **Ingress routing** (route table no IGW) |
+| Menos NAT Gateways em dezenas de VPCs | **Egress VPC** centralizada |
+| NAT Gateway caro por tráfego para S3/DynamoDB | **Gateway endpoint** (gratuito) |
+| Muito tráfego entre duas VPCs no TGW | **VPC peering** direto |
+| Grande volume de saída da AWS para o data center | **Direct Connect** (DTO mais barato) |
 
 [↑ Índice](#índice)
