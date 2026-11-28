@@ -840,37 +840,143 @@ O **AWS PrivateLink** é a tecnologia por trás dos interface endpoints, e ela n
 
 ### Contexto: service networking na camada de aplicação
 
-<!-- TODO: comunicação serviço a serviço entre VPCs e contas, sem gerenciar peering, Transit Gateway ou load balancers -->
+Em uma arquitetura de **microsserviços**, a aplicação é dividida em vários serviços pequenos (pedidos, pagamentos, estoque), muitas vezes de **times e contas AWS diferentes**, que conversam entre si por chamadas **HTTP** ou **gRPC** (um protocolo de chamadas entre serviços, mais eficiente que HTTP/JSON). Em uma empresa com dezenas de contas, conectar esses serviços pela **rede** dá muito trabalho:
+
+- **Conectividade:** as VPCs precisam de [peering](#vpc-peering) ou [Transit Gateway](#aws-transit-gateway), o que exige CIDRs **sem sobreposição**. Em empresas grandes, várias contas acabam usando o mesmo `10.0.0.0/16`.
+- **Um load balancer por serviço**, além de rotas e security groups em cada VPC.
+- **Autorização:** a rede só sabe dizer "o IP X pode falar com o IP Y na porta 443". Saber **qual serviço** está chamando e **se ele pode** chamar aquela API fica a cargo de cada aplicação (tokens, mTLS, bibliotecas próprias).
+- **Acesso amplo demais:** quem alcança a rede alcança tudo que os security groups permitem.
+
+Uma solução comum para isso é a ***service mesh*** (como Istio ou App Mesh): um proxy ao lado de cada serviço cuida de roteamento, autenticação e observabilidade. Funciona, mas é mais uma infraestrutura complexa para operar.
+
+O **Amazon VPC Lattice** leva essa ideia para um serviço **gerenciado**, sem proxies para instalar. Os serviços são conectados pela **camada de aplicação** (camada 7: HTTP, caminhos, headers e identidade IAM), e não pela camada de rede (IPs e rotas).
+
+![Diagrama VPC Lattice - Conectar serviços pela rede vs. pela aplicação](./img/amazon-vpc-lattice/amazon-vpc-lattice-01.png)
 
 [↑ Índice](#índice)
 
 ### O que é o VPC Lattice
 
-<!-- TODO: service network, services, target groups (EC2, ECS, EKS, Lambda, IP), listeners e regras de roteamento -->
+O VPC Lattice tem poucos componentes, e todos lembram um load balancer:
+
+![Diagrama VPC Lattice - Service network, services, VPC associations e target groups](./img/amazon-vpc-lattice/amazon-vpc-lattice-02.png)
+
+- **Service:** um serviço da aplicação (ex: "pagamentos"), com um nome DNS próprio. É formado por:
+  - **listeners:** protocolo e porta em que o service recebe chamadas: **HTTP**, **HTTPS**, **gRPC** ou **TLS passthrough** (o TLS é repassado ao target sem ser aberto);
+  - **regras:** decidem para qual target group cada requisição vai, por **caminho** (`/refunds/*`), **header**, **método HTTP** e **pesos** (90% para um grupo, 10% para outro);
+  - **target groups:** os destinos reais (instâncias EC2, IPs, funções **Lambda**, um **ALB**, tasks **ECS** ou pods **EKS**), com health checks.
+- **Service network:** um **agrupamento lógico** de services (ex: "loja-prod"). Quem tem acesso à service network pode chamar os services dela, sujeito às políticas de acesso. Um service pode estar em várias service networks.
+- **VPC association:** liga uma VPC **cliente** a uma service network. A partir daí, os recursos dessa VPC chamam os services pelo nome. A associação tem **security groups** próprios, que controlam quais origens da VPC podem usar a service network.
+- **Domínio próprio:** o service pode ter um nome como `pagamentos.loja.internal`, com certificado do ACM, além do nome gerado pela AWS.
+
+**Como a chamada chega ao serviço:**
+
+1. A aplicação chama o nome DNS do service.
+2. Dentro de uma VPC associada, o DNS devolve um IP **link-local** (`169.254.171.x`). Um endereço link-local é especial: só existe **dentro da VPC** e nunca é roteado para fora dela. O VPC Lattice intercepta o tráfego para esse endereço.
+3. O VPC Lattice aplica as regras e as políticas e entrega a requisição ao target, que pode estar em **outra VPC** ou **outra conta**.
+
+**Consequências importantes:**
+
+- **CIDRs sobrepostos não importam.** O cliente e o serviço podem estar ambos em `10.0.0.0/16`.
+- **Não há peering, Transit Gateway nem rotas** entre as VPCs envolvidas. O cliente só precisa de uma VPC associada; o serviço, de um target group.
+- O **security group dos targets** precisa liberar o tráfego vindo do VPC Lattice, usando a **managed prefix list** do VPC Lattice (que contém a faixa `169.254.171.0/24`), em vez de IPs dos clientes.
+
+![Diagrama VPC Lattice - Anatomia de um service: listener, regras e target groups](./img/amazon-vpc-lattice/amazon-vpc-lattice-03.png)
+
+**Usos típicos das regras e dos pesos:**
+
+- **canary** e **blue/green:** liberar a versão nova para uma fração do tráfego e aumentar aos poucos;
+- **migração gradual** (padrão *strangler fig*): rotear `/refunds/*` para um serviço novo em containers, enquanto o resto continua no monolito em EC2. O cliente não percebe a mudança, porque continua chamando o mesmo nome;
+- **serviços heterogêneos** atrás de um mesmo nome: EC2, ECS, EKS e Lambda misturados.
+
+**Observabilidade:** **access logs** de cada requisição (para CloudWatch Logs, S3 ou Firehose) e métricas no CloudWatch por service e por target group.
+
+**Custo:** por **hora de cada service**, por **GB processado** e por **requisição** HTTP. Para resource configurations (ver abaixo), por GB e por hora.
 
 [↑ Índice](#índice)
 
 ### Segurança: auth policies e IAM
 
-<!-- TODO: auth policies, SigV4, security groups na associação com a VPC -->
+O grande diferencial do VPC Lattice é poder decidir o acesso pela **identidade de quem chama**, e não só pelo IP. Uma requisição passa por **várias camadas** de controle:
+
+![Diagrama VPC Lattice - Camadas de segurança: security groups e auth policies](./img/amazon-vpc-lattice/amazon-vpc-lattice-04.png)
+
+1. **Security group da VPC association:** quais recursos da VPC cliente podem usar a service network. É controle de **rede**.
+2. **Auth policy da service network:** uma política IAM **ampla**, que vale para todos os services da rede. Exemplo: "só principals da minha organização" (`aws:PrincipalOrgID`).
+3. **Auth policy do service:** uma política IAM **fina**: **qual role** pode chamar, **qual método** e **qual caminho**. Exemplo: só a role `pedidos-app` pode fazer `POST` em `/charges`.
+4. **Security group do target:** precisa liberar a prefix list do VPC Lattice.
+
+Detalhes das **auth policies**:
+
+- São políticas IAM de **recurso** (como uma bucket policy), anexadas à service network e ao service. Com o **auth type `AWS_IAM`**, as **duas** precisam permitir.
+- A ação é `vpc-lattice-svcs:Invoke`, e as condições podem usar o caminho (`vpc-lattice-svcs:RequestPath`), o método (`vpc-lattice-svcs:RequestMethod`), headers, a VPC de origem e as chaves globais do IAM (`aws:PrincipalOrgID`, `aws:PrincipalTag` etc.).
+- Com `AWS_IAM`, o cliente precisa **assinar** as requisições com **SigV4**, o mesmo mecanismo que os SDKs da AWS usam para chamar as APIs da AWS, com as credenciais da role do cliente (role da instância, da task ECS ou da Lambda). Os SDKs da AWS ajudam a assinar.
+- Com o **auth type `NONE`**, não há verificação de IAM: só os security groups controlam o acesso.
+- O target recebe **headers** com a identidade de quem chamou, que a aplicação pode usar para autorização adicional.
+
+Esse modelo é uma aplicação de **zero trust entre serviços**: cada chamada é autenticada e autorizada pela identidade, independentemente da rede de origem. É o mesmo princípio do [Verified Access](#client-vpn-vs-aws-verified-access), só que **de serviço para serviço**, enquanto o Verified Access é **de usuário para aplicação**.
 
 [↑ Índice](#índice)
 
 ### Compartilhamento entre contas e acesso a recursos
 
-<!-- TODO: compartilhamento via RAM, resource configurations (bancos e recursos TCP), service network endpoints -->
+O VPC Lattice foi pensado para **ambientes multi-conta**. O desenho mais comum separa os papéis:
+
+![Diagrama VPC Lattice - Multi-conta, resource configurations e service network endpoints](./img/amazon-vpc-lattice/amazon-vpc-lattice-05.png)
+
+- **Conta de rede (central):** cria a **service network** e define a auth policy ampla. Compartilha a service network com a organização ou com OUs via **AWS RAM**.
+- **Contas donas dos serviços:** criam os **services** e os **associam** à service network compartilhada. Também podem compartilhar os **services** via RAM.
+- **Contas consumidoras:** fazem a **VPC association** com a service network. Cada time cuida do próprio serviço, e o time de rede controla quem participa.
+
+**Acesso a recursos TCP (resource configurations):** nem tudo é HTTP. Bancos de dados, caches e sistemas legados falam TCP. Desde o fim de 2024, o VPC Lattice também conecta **recursos**:
+
+- **Resource gateway:** o ponto de entrada na VPC onde o recurso está (o mesmo usado pelos [resource endpoints do PrivateLink](#aws-privatelink-vpc-endpoint-services)).
+- **Resource configuration:** descreve o recurso: um **RDS** (pelo ARN), um **IP** ou um **nome DNS**, com as portas. É associada à service network, como um service.
+- Os clientes da service network passam a alcançar o recurso por TCP, sem regras de camada 7 nem auth policies de requisição. O controle é por security groups e pelo compartilhamento via RAM.
+
+**Duas formas de uma VPC se conectar à service network:**
+
+| | **VPC association** | **Service network endpoint** |
+|---|---|---|
+| O que é | Associação direta da VPC à service network | Um **VPC endpoint** (tipo *service network*) com **IPs da própria VPC** |
+| Quem alcança | Só recursos **dentro** da VPC associada (o IP link-local não sai da VPC) | Também tráfego vindo de **on-premises** (VPN/DX), de VPCs **pareadas** e do **Transit Gateway** |
+| Service networks por VPC | **Uma** | **Várias** (um endpoint para cada) |
+| Usa | Security groups da associação | Security groups do endpoint (via PrivateLink) |
 
 [↑ Índice](#índice)
 
 ### VPC Lattice vs. PrivateLink e Transit Gateway
 
-<!-- TODO -->
+Os três conectam coisas entre VPCs, mas em **camadas** diferentes:
+
+![Diagrama VPC Lattice - Transit Gateway vs. PrivateLink vs. VPC Lattice](./img/amazon-vpc-lattice/amazon-vpc-lattice-06.png)
+
+| | **Transit Gateway / peering** | **PrivateLink** | **VPC Lattice** |
+|---|---|---|---|
+| Camada | 3 (rede) | 4 (transporte, um serviço) | 7 (aplicação) e TCP via resource configurations |
+| O que conecta | **Redes inteiras** | **Um serviço** atrás de um NLB | **Muitos serviços** por uma associação |
+| CIDRs sobrepostos | Não | Sim | Sim |
+| Direção | Bidirecional | Unidirecional (consumidor → serviço) | Cliente → service |
+| Roteamento por caminho/header | Não | Não | **Sim** |
+| Autorização por IAM | Não | Endpoint policy (simples) | **Auth policies por requisição** |
+| Melhor para | On-premises, inspeção centralizada, conectividade geral entre VPCs | Expor um serviço a muitos consumidores, SaaS, serviços AWS | Microsserviços entre muitas contas e VPCs, zero trust entre serviços |
+
+Eles **se complementam**. É comum ter Transit Gateway para conectividade de rede e on-premises, PrivateLink para serviços AWS e SaaS e VPC Lattice para a comunicação entre os microsserviços.
 
 [↑ Índice](#índice)
 
 ### Dicas para a prova
 
-<!-- TODO -->
+- "Microsserviços em **muitas contas e VPCs**, com **CIDRs sobrepostos**, precisam se comunicar sem gerenciar peering, Transit Gateway ou load balancers" → **VPC Lattice**.
+- "Autorizar chamadas entre serviços pela **identidade IAM**, por **caminho** ou **método**" → **auth policies** do VPC Lattice (auth type `AWS_IAM`, requisições assinadas com **SigV4**).
+- "Restringir todos os services aos principals da **organização**" → auth policy da **service network** com `aws:PrincipalOrgID`.
+- "Migrar gradualmente um monolito para microsserviços / **canary** / **blue/green** sem mudar o cliente" → regras com **target groups ponderados** no VPC Lattice.
+- "Serviços em **EC2, ECS, EKS e Lambda** expostos com um modelo único" → target groups do VPC Lattice (EKS via **AWS Gateway API Controller**).
+- "Time central controla a rede de serviços; times de produto publicam os próprios serviços" → **service network** na conta de rede compartilhada via **RAM**; services associados pelas contas donas.
+- "Targets não recebem tráfego do VPC Lattice" → **security group do target** precisa liberar a **managed prefix list** do VPC Lattice.
+- "Acesso a um **banco RDS** ou recurso **TCP** em outra conta, junto com os services" → **resource configuration** + **resource gateway** associados à service network.
+- "Clientes **on-premises** precisam chamar services do VPC Lattice" ou "uma VPC precisa de **várias** service networks" → **service network endpoint** (VPC endpoint).
+- "Expor **um** serviço TCP a muitos consumidores, ou consumir um SaaS" → **PrivateLink**. "Conectividade de rede completa e com on-premises" → **Transit Gateway**.
 
 [↑ Índice](#índice)
 
@@ -878,43 +984,180 @@ O **AWS PrivateLink** é a tecnologia por trás dos interface endpoints, e ela n
 
 ### Contexto: VPN e IPsec
 
-<!-- TODO -->
+Uma empresa com **data center** (ou escritórios e filiais) quase sempre precisa que essas redes conversem com as VPCs de forma **privada**: o servidor `192.168.1.10` do data center acessando o banco `10.0.1.20` da VPC como se estivessem na mesma rede. Existem dois caminhos:
+
+- **Um "cabo" dedicado** entre o data center e a AWS: é o [Direct Connect](#aws-direct-connect). É estável e rápido, mas leva **semanas ou meses** para ser instalado e custa mais.
+- **Usar a internet**, que o data center já tem. O problema é que a internet é uma rede **pública**:
+  - qualquer equipamento no meio do caminho poderia **ler ou alterar** os pacotes;
+  - os IPs privados ([RFC 1918](#contexto-endereços-ip-e-notação-cidr)) **não trafegam** na internet. Os roteadores da internet descartam pacotes com destino `10.x.x.x`.
+
+A **VPN** (*Virtual Private Network*, rede privada virtual) resolve isso: ela cria uma rede privada **por cima** da internet. A técnica central é o **túnel**:
+
+1. O roteador do data center pega o pacote original (com IPs privados) e o **criptografa inteiro**.
+2. Ele **embrulha** esse pacote criptografado dentro de um **pacote novo**, com IPs **públicos** de origem (o roteador) e de destino (o endpoint VPN da AWS). Isso é o **encapsulamento**.
+3. O pacote novo atravessa a internet normalmente. Quem interceptar vê apenas os IPs públicos e dados embaralhados.
+4. O endpoint da AWS **desembrulha** e descriptografa o pacote e entrega o original à VPC, com os endereços privados intactos.
+
+Para as duas redes, é como se houvesse um **cabo privado** ligando uma à outra: esse "cabo virtual" é o túnel.
+
+![Diagrama Site-to-Site VPN - Túnel IPsec e encapsulamento](./img/aws-site-to-site-vpn/aws-site-to-site-vpn-01.png)
+
+**IPsec** (*IP Security*) é o conjunto de protocolos padrão que a AWS usa para esses túneis:
+
+- **IKE** (*Internet Key Exchange*): é a "negociação" antes de enviar dados. Os dois lados **se autenticam** (com uma senha compartilhada, a ***pre-shared key***, ou com **certificados**) e combinam as chaves de criptografia. A AWS suporta **IKEv1** e **IKEv2**.
+- **ESP** (*Encapsulating Security Payload*): é o protocolo que criptografa e protege cada pacote de dados dentro do túnel.
+- **Portas que o firewall do data center precisa liberar:** UDP **500** (IKE), UDP **4500** (*NAT traversal*, usado quando o roteador está atrás de um NAT) e o protocolo IP **50** (ESP).
+
+Existem dois tipos de VPN, e a AWS tem um serviço para cada:
+
+| Tipo | Conecta | Serviço AWS |
+|---|---|---|
+| **Site-to-site** (rede a rede) | Uma **rede inteira** (data center, filial) a outra rede (a VPC). Os usuários não instalam nada: o roteador faz tudo | **AWS Site-to-Site VPN** (esta seção) |
+| **Acesso remoto** (cliente a rede) | Um **computador** individual (notebook de um funcionário) a uma rede | [AWS Client VPN](#aws-client-vpn) |
 
 [↑ Índice](#índice)
 
 ### O que é o Site-to-Site VPN
 
-<!-- TODO: Virtual Private Gateway, Customer Gateway, túneis redundantes -->
+O **AWS Site-to-Site VPN** é o serviço gerenciado que cria túneis **IPsec** entre a sua rede e a AWS. Ele tem quatro componentes:
+
+![Diagrama Site-to-Site VPN - Componentes: customer gateway, VPN connection e virtual private gateway](./img/aws-site-to-site-vpn/aws-site-to-site-vpn-02.png)
+
+- **Customer gateway device:** o equipamento **físico ou de software** no seu data center que fala IPsec (um roteador ou firewall da Cisco, Juniper, Palo Alto, Fortinet, pfSense etc.). A AWS **não gerencia** esse equipamento.
+- **Customer gateway (CGW):** um **recurso na AWS** que apenas **descreve** o seu equipamento:
+  - o **IP público** dele (que deve ser estático). Com autenticação por **certificado** (emitido por uma CA privada do AWS Private CA), o IP pode ser omitido, o que é útil quando ele é dinâmico;
+  - o **ASN** (número que identifica a sua rede no BGP, explicado na [próxima subseção](#roteamento-estático-vs-dinâmico-bgp)).
+- **Lado AWS da VPN** (onde os túneis terminam):
+  - **Virtual private gateway (VGW):** o "roteador VPN" de **uma única VPC**. Ele é criado e **anexado** à VPC (uma VPC tem no máximo um VGW). Tem um ASN próprio (padrão da Amazon ou escolhido por você).
+  - **Transit Gateway:** a VPN vira um **attachment** do [Transit Gateway](#integração-com-direct-connect-e-vpn) e alcança **todas** as VPCs ligadas a ele. É o recomendado para mais de uma VPC e o único que suporta ECMP e Accelerated VPN.
+  - **Cloud WAN:** a VPN também pode terminar diretamente em uma [core network do Cloud WAN](#aws-cloud-wan).
+- **VPN connection:** a ligação entre o customer gateway e o VGW (ou Transit Gateway). Cada VPN connection cria **sempre 2 túneis**:
+  - cada túnel tem um **endpoint público da AWS** diferente, em **AZs diferentes**. Se uma AZ ou um endpoint falhar, o outro túnel continua;
+  - cada túnel tem opções próprias: versão do IKE, algoritmos de criptografia, pre-shared key, *Dead Peer Detection* (detecção de que o outro lado parou de responder) e o ***startup action*** (por padrão, **o seu equipamento inicia** a negociação; é possível configurar a **AWS para iniciar**).
+  - A AWS gera um **arquivo de configuração** pronto para os principais fabricantes, para você aplicar no seu equipamento.
+
+**Depois que os túneis sobem, ainda faltam três coisas** (a causa mais comum de "a VPN está UP mas nada funciona"):
+
+1. **Route tables das subnets:** uma rota para o CIDR do data center apontando para o VGW (manual ou por *route propagation*, veja abaixo).
+2. **Security groups e NACLs:** liberar o tráfego vindo do CIDR do data center.
+3. **Firewall e rotas do data center:** liberar e rotear o CIDR da VPC pelo túnel.
+
+**Custo e desempenho:**
+
+- Cobrança **por hora de VPN connection** (cerca de US$ 0,05/h em us-east-1) + **data transfer out** da AWS (como o tráfego para a internet). Não há equipamento nem contrato com operadora.
+- Até **1,25 Gbps** e cerca de 140 mil pacotes por segundo **por túnel**. Desde 2025, VPNs no **Transit Gateway** ou no **Cloud WAN** podem usar ***large bandwidth tunnels*** de até **5 Gbps** por túnel (não disponível no VGW nem com Accelerated VPN). Para a prova, o número clássico continua sendo **1,25 Gbps**.
+- A latência e a banda **variam** com a internet: não há garantia, ao contrário do Direct Connect.
+
+> **Obs:** também existe a **Private IP VPN**: túneis IPsec que passam **por dentro do Direct Connect** usando IPs privados, para criptografar o tráfego da conexão dedicada. Ela é tratada na subseção de [criptografia do Direct Connect](#criptografia).
 
 [↑ Índice](#índice)
 
 ### Roteamento estático vs. dinâmico (BGP)
 
-<!-- TODO: route propagation -->
+Com o túnel no ar, cada lado precisa saber **quais redes existem do outro lado** para montar as suas rotas. A VPC precisa saber que `192.168.0.0/16` fica atrás do VGW, e o data center precisa saber que `10.0.0.0/16` fica atrás do túnel. Há duas formas de informar isso:
+
+- **Roteamento estático:** você **digita** os prefixos (CIDRs) do data center na VPN connection, e configura no seu equipamento os prefixos da AWS. Nada muda sozinho.
+- **Roteamento dinâmico com BGP:** os roteadores **conversam** e **anunciam** uns aos outros as redes que conhecem.
+  - **BGP** (*Border Gateway Protocol*) é o protocolo que os roteadores da própria internet usam para trocar rotas entre operadoras. Cada lado diz "eu alcanço estas redes", e o outro monta as rotas a partir disso.
+  - Cada rede que fala BGP é identificada por um **ASN** (*Autonomous System Number*). Redes privadas usam ASNs da faixa privada (como **64512 a 65534**). O seu lado e o lado AWS precisam de ASNs **diferentes**.
+  - Na VPN da AWS, roda **uma sessão BGP dentro de cada túnel**, usando IPs internos do túnel da faixa `169.254.x.x/30`.
+  - Se um túnel cai, a sessão BGP dele cai junto, as rotas dele são **retiradas** e o tráfego passa para o outro túnel **automaticamente**.
+
+![Diagrama Site-to-Site VPN - Roteamento estático vs. BGP](./img/aws-site-to-site-vpn/aws-site-to-site-vpn-03.png)
+
+**Route propagation:** é uma opção da **route table da subnet**. Ligada, ela faz o VGW **inserir sozinho** na route table as rotas que conhece (as aprendidas por BGP e também as rotas estáticas da VPN connection). Sem ela, você adiciona as rotas à mão. No Transit Gateway, o equivalente é a **propagação** do attachment VPN nas route tables do TGW.
+
+**Quando o mesmo destino chega por mais de um caminho** (por exemplo, VPN e Direct Connect anunciando `192.168.0.0/16`), a VPC escolhe nesta ordem:
+
+1. A rota **mais específica** vence ([longest prefix match](#longest-prefix-match-rotas-mais-específicas)): `192.168.1.0/24` ganha de `192.168.0.0/16`, venha de onde vier.
+2. **Rotas estáticas** da route table vencem rotas **propagadas**.
+3. Entre rotas propagadas pelo VGW: rotas BGP do **Direct Connect** > rotas **estáticas da VPN** > rotas **BGP da VPN**.
+4. Entre rotas BGP de VPN para o mesmo prefixo: o menor **AS_PATH** (caminho com menos "saltos" entre redes).
+
+Essa ordem explica o padrão "**Direct Connect principal e VPN de backup**": com o mesmo prefixo, o Direct Connect sempre vence, e a VPN só assume se ele cair. Para preferir um túnel ou uma VPN sobre outra, o data center usa ***AS_PATH prepending***: repete o próprio ASN no anúncio do caminho reserva, que assim parece "mais longo" e menos atraente.
+
+**Limites:** a quantidade de rotas que o seu equipamento pode anunciar por BGP para uma VPN no VGW é **limitada (cerca de 100)**. Com muitas redes no data center, **sumarize** (anuncie `10.0.0.0/8` em vez de centenas de `/24`).
 
 [↑ Índice](#índice)
 
 ### Acesso à internet e alta disponibilidade
 
-<!-- TODO -->
+**Acesso à internet passando pela VPN**
+
+A VPN costuma levantar duas perguntas: o data center pode usar a **saída para a internet da VPC**? E a VPC pode sair para a internet **pelo data center**?
+
+![Diagrama Site-to-Site VPN - Acesso à internet pela VPN](./img/aws-site-to-site-vpn/aws-site-to-site-vpn-04.png)
+
+- **Data center → VPN → NAT Gateway ou IGW da VPC: não funciona.** O NAT Gateway e o Internet Gateway **não atendem tráfego que chegou por VPN, Direct Connect ou peering**. É a mesma regra de *edge-to-edge* vista no [VPC Peering](#configurações-inválidas-sobreposição-transitividade-e-edge-to-edge).
+- **Data center → VPN → NAT instance: funciona.** A NAT instance é uma EC2 comum: ela recebe o pacote, troca o IP de origem pelo dela e o reenvia. Para a AWS, o tráfego saindo para a internet é da instância.
+- **VPC → VPN → data center → internet: funciona.** Basta a rota `0.0.0.0/0 → vgw` na subnet privada. É usado quando a política da empresa exige que **toda** a saída para a internet passe pelo **firewall corporativo** (com o custo de latência e de banda da VPN).
+- **Com Transit Gateway**, o data center pode usar os NAT Gateways de uma [egress VPC](#compartilhamento-via-ram-e-arquiteturas-multi-conta): o tráfego entra na egress VPC pelo **attachment do TGW**, não por uma VPN da VPC, então a restrição acima não se aplica.
+
+**Alta disponibilidade**
+
+![Diagrama Site-to-Site VPN - Alta disponibilidade com dois customer gateways](./img/aws-site-to-site-vpn/aws-site-to-site-vpn-05.png)
+
+- **O lado AWS já é redundante:** 2 túneis, em endpoints de AZs diferentes.
+- **Configure sempre os 2 túneis.** A AWS faz **manutenções** em um túnel de cada vez. Com apenas um túnel configurado, a VPN cai durante a manutenção.
+- **O ponto fraco é o seu lado.** Com um único roteador e um único link de internet, uma falha neles derruba tudo. O desenho recomendado é:
+  - **2 customer gateway devices** (de preferência com **provedores de internet diferentes**);
+  - **2 VPN connections** (uma para cada dispositivo), somando **4 túneis**;
+  - **BGP** para que o failover seja automático.
+- **Monitoramento:**
+  - métricas do CloudWatch por túnel: **`TunnelState`** (1 = UP, 0 = DOWN), **`TunnelDataIn`** e **`TunnelDataOut`**. Um alarme em `TunnelState` avisa quando um túnel cai;
+  - **logs dos túneis** no CloudWatch Logs, com os detalhes da negociação IKE/IPsec e do BGP, para descobrir **por que** um túnel não sobe;
+  - **AWS Health**, que avisa sobre manutenções programadas nos endpoints.
 
 [↑ Índice](#índice)
 
 ### Accelerated Site-to-Site VPN e ECMP
 
-<!-- TODO: Global Accelerator, limite de 1,25 Gbps por túnel, ECMP com Transit Gateway -->
+**O problema da banda:** cada túnel tem limite de cerca de **1,25 Gbps**, e na VPN padrão só **um** túnel carrega o tráfego de cada vez (o outro é reserva). Para mais banda, a solução é usar **várias VPNs ao mesmo tempo**.
+
+![Diagrama Site-to-Site VPN - Accelerated VPN e ECMP no Transit Gateway](./img/aws-site-to-site-vpn/aws-site-to-site-vpn-06.png)
+
+- **ECMP** (*Equal-Cost Multi-Path*, "vários caminhos de mesmo custo"): quando o BGP aprende o mesmo destino por vários túneis igualmente bons, o roteador **divide o tráfego** entre todos eles, em vez de escolher um só.
+  - Exemplo: 2 VPN connections × 2 túneis = 4 túneis × 1,25 Gbps ≈ **5 Gbps** agregados.
+  - A divisão é **por fluxo** (cada conexão TCP/UDP fica sempre no mesmo túnel, para não chegar fora de ordem). Por isso **um único fluxo** nunca passa do limite de um túnel.
+  - **Exige:** **Transit Gateway** (ou Cloud WAN) com suporte a ECMP habilitado, **BGP**, e um equipamento no data center que também faça ECMP. O **VGW não faz ECMP**.
+- **Accelerated Site-to-Site VPN:** em vez de atravessar a internet inteira até a Region, os túneis terminam na **edge location** da AWS mais próxima do data center, usando a rede do [Global Accelerator](compute-and-load-balancing.md#aws-global-accelerator). De lá, o tráfego segue pelo **backbone da AWS**.
+  - Ganho: menos saltos pela internet pública, com **latência menor e mais estável** e menos perda de pacotes. Faz diferença quando o data center está **longe** da Region (por exemplo, filial na Ásia acessando us-east-1).
+  - Requisitos: só para VPNs no **Transit Gateway** (não no VGW), escolhido **na criação** da VPN connection (não dá para converter uma VPN existente), e com custo adicional do Global Accelerator.
 
 [↑ Índice](#índice)
 
 ### AWS VPN CloudHub
 
-<!-- TODO -->
+Uma empresa com **várias filiais** pode querer que elas conversem **entre si**, e não só com a AWS, sem contratar links dedicados entre todas. O **AWS VPN CloudHub** usa o **VGW** como **hub** (ver [hub-and-spoke](#contexto-topologia-hub-and-spoke)) para isso:
+
+![Diagrama Site-to-Site VPN - AWS VPN CloudHub](./img/aws-site-to-site-vpn/aws-site-to-site-vpn-07.png)
+
+- Cada filial tem um **customer gateway** com **ASN BGP único** e uma VPN connection para o **mesmo VGW**.
+- O VGW **re-anuncia** via BGP, para cada filial, as rotas que aprendeu das outras. Assim, São Paulo aprende que `192.168.30.0/24` (Recife) é alcançável pela VPN, e o tráfego entre as duas passa pelo VGW.
+- **Requisitos:** BGP, ASNs diferentes por filial e **CIDRs sem sobreposição**.
+- Não é um recurso separado: é só o comportamento do VGW com várias VPNs. Paga-se apenas as VPN connections e o tráfego. Também funciona misturando filiais por VPN e por Direct Connect no mesmo VGW.
+- **Limitação:** o tráfego entre filiais vai pela **internet**, sem garantia de latência ou banda. Hoje, o mesmo resultado pode ser obtido com **Transit Gateway**, que dá mais controle (route tables, segmentação), ou com **Cloud WAN** para redes globais.
 
 [↑ Índice](#índice)
 
 ### Dicas para a prova
 
-<!-- TODO -->
+- "Conectar o data center à VPC **rapidamente** e com **baixo custo**, pela internet, com criptografia" → **Site-to-Site VPN**.
+- "Conexão com **banda e latência consistentes**" ou "**tráfego muito alto**" → **Direct Connect**, não VPN.
+- "Direct Connect com **backup** de baixo custo" → **Site-to-Site VPN** como reserva, com **BGP** (o Direct Connect é preferido para o mesmo prefixo).
+- "Precisa de conectividade **imediata** enquanto o Direct Connect é instalado (semanas)" → **VPN** agora e Direct Connect depois.
+- "Túneis UP, mas as instâncias não respondem" → falta **rota** para o CIDR on-premises (route propagation ou rota manual para o VGW), ou **security group/NACL** bloqueando o CIDR do data center.
+- "Um túnel cai periodicamente e a conexão é interrompida" → manutenção da AWS: configurar **os dois túneis** e usar **BGP** para failover.
+- "VPN sem **ponto único de falha** do lado do cliente" → **2 customer gateway devices**, **2 VPN connections** (4 túneis) e BGP.
+- "Rotas do data center mudam com frequência" ou "failover automático" → **roteamento dinâmico (BGP)**. "Equipamento não suporta BGP" → **rotas estáticas**.
+- "VPN com **mais de 1,25 Gbps**" → várias VPN connections no **Transit Gateway** com **ECMP** (exige BGP). O **VGW não suporta ECMP**.
+- "VPN de usuários **distantes da Region** com latência alta e instável" → **Accelerated Site-to-Site VPN** (exige Transit Gateway e precisa ser definida na criação).
+- "Conectar **várias VPCs** a uma mesma VPN" → **VPN no Transit Gateway**. Uma VPN no **VGW** só alcança **a própria VPC**: ela **não** chega às VPCs pareadas (sem *edge-to-edge*).
+- "**Filiais** precisam se comunicar entre si pela AWS, com baixo custo" → **AWS VPN CloudHub** (VGW + várias VPNs com ASNs diferentes) ou Transit Gateway.
+- "Data center deve usar o **NAT Gateway** da VPC para sair para a internet via VPN" → **não funciona**. Usar **NAT instance**, uma **egress VPC** via Transit Gateway ou a saída do próprio data center.
+- "**Toda** saída para a internet deve passar pelo firewall corporativo" → rota `0.0.0.0/0` para o **VGW**/Transit Gateway na VPC.
+- "Equipamento do cliente com **IP dinâmico** ou exigência de autenticação por **certificado**" → customer gateway com **certificado** do AWS Private CA, em vez de pre-shared key.
+- "Ser alertado quando a VPN cair" → alarme do CloudWatch na métrica **`TunnelState`**. "Descobrir por que o túnel não sobe" → **logs dos túneis** no CloudWatch Logs.
 
 [↑ Índice](#índice)
 
@@ -922,27 +1165,143 @@ O **AWS PrivateLink** é a tecnologia por trás dos interface endpoints, e ela n
 
 ## AWS Client VPN
 
+### Contexto: acesso remoto de usuários
+
+O [Site-to-Site VPN](#aws-site-to-site-vpn) liga **redes inteiras** (o data center, uma filial) à AWS: o roteador faz o túnel, e as pessoas daquela rede não precisam fazer nada. Mas há um outro problema: o **funcionário** que trabalha **de casa**, de um hotel ou de um café precisa acessar recursos **privados** da VPC (um banco de dados, uma aplicação interna, um servidor via SSH), e não está em nenhuma rede da empresa.
+
+Abrir esses recursos para a internet não é opção. As soluções tradicionais têm limites:
+
+- **Bastion host** (ver [Acesso administrativo](#acesso-administrativo-bastion-host-e-alternativas)): serve para SSH ou RDP em servidores, mas não para um analista usar a aplicação interna pelo navegador ou uma ferramenta de banco de dados.
+- **VPN corporativa no data center**: o usuário entra na rede do data center e chega à AWS pelo Site-to-Site VPN. Funciona, mas todo o tráfego dá uma volta pelo data center, e os servidores de VPN de lá precisam aguentar todos os usuários.
+
+A **VPN de acesso remoto** (*client-to-site*) resolve isso: um **programa no computador** do usuário (o **cliente VPN**) cria um túnel criptografado até a rede da empresa. Enquanto conectado, o notebook se comporta como se estivesse **dentro** da rede, com um IP privado dela. O **AWS Client VPN** é esse serviço, gerenciado pela AWS e terminando diretamente na VPC.
+
+[↑ Índice](#índice)
+
 ### O que é o Client VPN
 
-<!-- TODO -->
+O **AWS Client VPN** é um serviço de VPN de acesso remoto **gerenciado** e **elástico** (escala sozinho com o número de usuários). Ele é baseado em **OpenVPN**, um padrão aberto de VPN que usa **TLS** (a mesma criptografia do HTTPS) em vez de IPsec.
+
+![Diagrama Client VPN - Visão geral](./img/aws-client-vpn/aws-client-vpn-01.png)
+
+**Componentes:**
+
+- **Client VPN endpoint:** o recurso central, criado em uma Region. É nele que os clientes se conectam. Na criação, você define:
+  - o **client CIDR**: a faixa de IPs entregue aos notebooks conectados (entre `/12` e `/22`, por exemplo `172.16.0.0/22`). Ela **não pode se sobrepor** ao CIDR da VPC nem às redes que serão acessadas, e não pode ser alterada depois;
+  - o método de **autenticação**, o certificado de servidor (no **ACM**), os **servidores DNS** entregues aos clientes (por exemplo, o Resolver da VPC, para resolver private hosted zones) e o transporte: **UDP 1194** ou **TCP 443** (útil em redes que só liberam HTTPS).
+- **Target network association:** a associação do endpoint a uma **subnet** da VPC. Cada subnet associada recebe uma **ENI** do endpoint, por onde o tráfego dos usuários entra na VPC. Associe subnets em **AZs diferentes** (uma por AZ) para alta disponibilidade. Todas as associações de um endpoint ficam na **mesma VPC**.
+- **Security groups:** aplicados às ENIs do endpoint. Os recursos de destino podem liberar o acesso referenciando esse security group.
+- **Cliente:** o **AWS-provided client** (Windows, macOS, Linux) ou **qualquer cliente OpenVPN**. O usuário importa um **arquivo de configuração** (`.ovpn`), que pode ser baixado por um **portal de autoatendimento** (*self-service portal*).
+
+**Source NAT:** o tráfego do usuário sai da ENI com o **IP da ENI**, não com o IP do client CIDR. Para a VPC, quem acessa o banco é `10.0.1.50` (a ENI), e não `172.16.0.5` (o notebook). Isso tem duas consequências:
+
+- os security groups de destino liberam a **ENI** (ou o security group dela), não o client CIDR;
+- o acesso funciona **através** de peering, VPN e Transit Gateway (ver [Cenários de acesso](#cenários-de-acesso)).
+
+**O caminho de uma conexão** passa por várias verificações, e cada uma pode bloquear o acesso:
+
+![Diagrama Client VPN - Etapas de uma conexão: autenticação, authorization rules e rotas](./img/aws-client-vpn/aws-client-vpn-02.png)
+
+1. **Autenticação** (quem é você?). Três opções:
+
+   | Método | Como funciona | Quando usar |
+   |---|---|---|
+   | **Mutual authentication** (certificados) | Servidor e cliente apresentam **certificados** emitidos pela mesma CA (importados no ACM). Cada usuário ou dispositivo tem o seu | Sem diretório de usuários; autenticar o **dispositivo** |
+   | **Active Directory** | Usuário e senha do AD, via **AWS Directory Service** (AWS Managed Microsoft AD ou AD Connector para um AD on-premises). Suporta **MFA** | A empresa já usa AD |
+   | **Federada (SAML 2.0)** | Login no **provedor de identidade** (IAM Identity Center, Okta, Microsoft Entra ID), com o MFA dele | Single sign-on com o IdP corporativo |
+
+   O certificado mútuo pode ser **combinado** com AD ou SAML: o usuário precisa ter o certificado **e** fazer login.
+2. **Client connect handler** (opcional): uma **função Lambda** chamada a cada nova conexão, que decide se ela é aceita. Serve para regras próprias: checar a postura do dispositivo, horário, localização ou bloquear um usuário específico.
+3. **Authorization rules:** definem **quais redes** cada usuário pode acessar. Cada regra liga um **CIDR de destino** a um **grupo** (do AD ou do IdP SAML) ou a **todos os usuários**. Funcionam como um firewall por grupo: o grupo "DBAs" acessa a subnet dos bancos, o grupo "Desenvolvedores" acessa a VPC inteira.
+4. **Route table do endpoint:** define **por qual subnet associada** o tráfego para cada destino sai. A rota da VPC local é criada automaticamente na associação. As outras (peering, on-premises, internet) você adiciona.
+5. **Security groups e rotas da VPC:** depois de entrar pela ENI, o tráfego segue as regras normais da VPC: o security group do destino e a route table da subnet.
+
+> **Obs:** authorization rules e rotas são **independentes**. A rota diz **por onde** o tráfego vai; a authorization rule diz **quem pode** ir. Um destino só funciona com **os dois**. "Usuário conecta, mas não acessa nada" quase sempre é falta de authorization rule ou de rota.
+
+**Split tunnel:**
+
+![Diagrama Client VPN - Full tunnel vs. split tunnel](./img/aws-client-vpn/aws-client-vpn-03.png)
+
+- **Full tunnel (padrão):** **todo** o tráfego do notebook vai pelo túnel, inclusive sites da internet. A empresa pode inspecionar tudo, mas paga por todo esse tráfego e o usuário tem mais latência.
+- **Split tunnel:** só o tráfego para os destinos da **route table do endpoint** vai pelo túnel; o resto (YouTube, e-mail pessoal) sai direto pela internet do usuário. Reduz custo de data transfer e melhora o desempenho.
+
+**Operação e custo:**
+
+- **Connection logs** no **CloudWatch Logs**: quem conectou, quando, de qual IP e por quanto tempo (útil para auditoria).
+- **Duração máxima da sessão** configurável (8 a 24 horas), **banner** de login exibido no cliente e opção de permitir **client-to-client** (usuários conectados se comunicando entre si).
+- **Custo:** **por hora de cada subnet associada** + **por hora de cada conexão ativa** (cerca de US$ 0,10/h por associação e US$ 0,05/h por conexão em us-east-1), além do data transfer. Associações paradas custam mesmo sem usuários conectados.
 
 [↑ Índice](#índice)
 
 ### Cenários de acesso
 
-<!-- TODO: VPC peered, on-premises, internet, Transit Gateway -->
+O endpoint fica associado a **uma VPC**, mas os usuários podem alcançar muito mais que ela. A regra é sempre a mesma: **rota** na route table do endpoint (saindo pela subnet associada) + **authorization rule** para o destino + **route table da subnet associada** sabendo chegar lá.
+
+![Diagrama Client VPN - Cenários de acesso: peering, on-premises, internet e Transit Gateway](./img/aws-client-vpn/aws-client-vpn-04.png)
+
+| Cenário | O que configurar |
+|---|---|
+| **Recursos da própria VPC** | Nada além da associação (a rota local é automática) e de uma authorization rule para o CIDR da VPC |
+| **VPC pareada** (peering) | Rota no endpoint para o CIDR da VPC pareada; authorization rule; a subnet associada com rota para o peering; o security group da VPC pareada liberando os IPs da VPC associada |
+| **On-premises** | Rota no endpoint para o CIDR do data center; authorization rule; a VPC conectada ao data center por **Site-to-Site VPN** ou **Direct Connect** |
+| **Internet** (full tunnel) | Rota `0.0.0.0/0` no endpoint; authorization rule para `0.0.0.0/0`; a subnet associada com rota para um **NAT Gateway** ou **Internet Gateway** |
+| **Várias VPCs via Transit Gateway** | Rota no endpoint para os CIDRs das outras VPCs; authorization rules; a subnet associada com rota para o **Transit Gateway**. É o desenho mais escalável: um único endpoint em uma VPC central dá acesso a toda a rede |
+
+**Por que isso funciona, se peering e VPN não são transitivos?** Por causa do **source NAT**: o tráfego sai da ENI com um IP **da VPC associada**. Para a VPC pareada, o data center ou o NAT Gateway, o pacote vem de **dentro** da VPC associada, e não "de fora". Por isso a regra de [edge-to-edge](#configurações-inválidas-sobreposição-transitividade-e-edge-to-edge) não bloqueia.
 
 [↑ Índice](#índice)
 
 ### Client VPN vs. AWS Verified Access
 
-<!-- TODO: acesso zero trust a aplicações sem VPN -->
+A VPN segue o modelo de **perímetro**, também chamado de "castelo e fosso": quem está **dentro** da rede é confiável, quem está fora não. O usuário autentica **uma vez**, recebe um IP da rede e passa a alcançar tudo que as regras de rede permitem.
+
+Esse modelo tem problemas conhecidos:
+
+- **Acesso amplo demais:** quem precisa de uma única aplicação acaba com acesso de rede a muitas outras.
+- **Confiança avaliada só na conexão:** se o notebook for comprometido depois de conectar, ele continua dentro da rede.
+- **Movimento lateral:** um atacante que entra na VPN pode explorar outros sistemas a partir dali.
+
+O modelo **zero trust** ("confiança zero") inverte a lógica: **nunca confiar por estar na rede, sempre verificar**. Cada acesso a cada aplicação é avaliado com base em **quem é o usuário** e **em que estado está o dispositivo**, independentemente de onde ele está.
+
+![Diagrama Client VPN - VPN (perímetro) vs. Verified Access (zero trust)](./img/aws-client-vpn/aws-client-vpn-05.png)
+
+O **AWS Verified Access** é o serviço de zero trust da AWS:
+
+- **Sem VPN:** o usuário acessa as aplicações web pelo **navegador**, por uma URL. Para aplicações **não HTTP** (SSH, RDP, bancos de dados, TCP em geral, suportadas desde 2025), ele usa um ***connectivity client*** da AWS.
+- **Trust providers:** as fontes de informação usadas na decisão:
+  - de **identidade**: **IAM Identity Center** ou qualquer IdP **OIDC** (Okta, Microsoft Entra ID etc.);
+  - de **dispositivo**: ferramentas de gestão e segurança de endpoints (**Jamf**, **CrowdStrike**, **JumpCloud**), que informam se o computador está atualizado, criptografado, com antivírus etc.
+- **Políticas por aplicação**, escritas em **Cedar** (linguagem de políticas da AWS), avaliadas a **cada requisição**. Exemplo: "o grupo Financeiro acessa o app financeiro, somente de dispositivos gerenciados com risco baixo".
+- **Endpoints:** a aplicação fica atrás de um **ALB**, **NLB**, **ENI** ou, para acesso não HTTP, um endpoint RDS ou uma faixa de IPs (CIDR).
+- **Logs** detalhados de cada requisição e integração com o **AWS WAF**.
+
+| | **AWS Client VPN** | **AWS Verified Access** |
+|---|---|---|
+| Modelo | Perímetro: o usuário **entra na rede** | Zero trust: o usuário acessa **uma aplicação** |
+| Granularidade | Redes (CIDRs), por grupo | Aplicação, por requisição |
+| Verificação | Na conexão | A cada requisição, incluindo a postura do dispositivo |
+| Cliente | Cliente VPN (OpenVPN) | **Navegador** (HTTP) ou connectivity client (TCP) |
+| Melhor para | Acesso amplo à rede, protocolos variados, administradores e ferramentas que precisam de IP na rede | Aplicações internas para muitos usuários (funcionários, terceiros), sem dar acesso à rede |
 
 [↑ Índice](#índice)
 
 ### Dicas para a prova
 
-<!-- TODO -->
+- "Funcionários remotos precisam acessar recursos **privados** da VPC de qualquer lugar" → **AWS Client VPN**.
+- "Conectar a **rede** do data center ou de uma filial" → **Site-to-Site VPN**, não Client VPN.
+- "Autenticar usuários remotos com o **Active Directory** corporativo" → Client VPN com **AD** (AWS Managed Microsoft AD ou **AD Connector**).
+- "Autenticar com o **IdP** corporativo (Okta, Entra ID) e MFA" → Client VPN com **autenticação federada (SAML 2.0)**.
+- "Usuários diferentes devem acessar **redes diferentes**" → **authorization rules** por grupo do AD ou do IdP.
+- "Usuário conecta à VPN, mas **não acessa** o recurso" → falta **authorization rule**, **rota** na route table do endpoint, ou o **security group** do destino não libera a ENI do endpoint.
+- "Usuários remotos precisam acessar uma **VPC pareada**, o **data center** ou **várias VPCs**" → rotas no endpoint + authorization rules (+ Transit Gateway para muitas VPCs). Funciona por causa do **source NAT**.
+- "Reduzir o custo e a latência: só o tráfego da AWS deve passar pela VPN" → **split tunnel**.
+- "Todo o tráfego de internet dos usuários deve ser inspecionado pela empresa" → **full tunnel** com rota `0.0.0.0/0` para NAT Gateway/IGW (ou para um firewall).
+- "Bloquear conexões com regras próprias (postura do dispositivo, horário)" → **client connect handler** (Lambda).
+- "Auditar quem se conectou à VPN e quando" → **connection logs** no CloudWatch Logs.
+- "Alta disponibilidade do Client VPN" → associar **subnets em várias AZs**.
+- "Usuário em rede que só libera HTTPS" → Client VPN com **TCP 443**.
+- "Acesso a aplicações internas **sem VPN**, com verificação de **identidade e postura do dispositivo** a cada requisição (**zero trust**)" → **AWS Verified Access**.
+- "Terceiros ou parceiros precisam de **uma** aplicação interna, sem acesso à rede" → **Verified Access**.
 
 [↑ Índice](#índice)
 
@@ -950,55 +1309,202 @@ O **AWS PrivateLink** é a tecnologia por trás dos interface endpoints, e ela n
 
 ### Contexto: conexão dedicada vs. internet
 
-<!-- TODO -->
+O [Site-to-Site VPN](#aws-site-to-site-vpn) resolve a conexão com o data center usando a **internet**, que é rápida de configurar e barata. Mas a internet é uma rede **compartilhada**:
+
+- entre o data center e a AWS, o pacote passa por **vários roteadores de empresas diferentes** (provedor local, operadoras, pontos de troca de tráfego);
+- o caminho pode **mudar** a qualquer momento, e cada trecho é dividido com milhões de outros usuários;
+- o resultado é **latência variável** (ora 20 ms, ora 80 ms), **perda de pacotes** em horários de pico e **banda sem garantia**.
+
+Para muitas cargas isso não importa. Mas há casos em que importa:
+
+- **grandes volumes** de dados (backup, migração, replicação de banco);
+- **latência estável** (sistemas de trading, voz e vídeo, bancos de dados acessados do data center);
+- **exigências regulatórias** de não trafegar pela internet pública.
+
+A alternativa é um **cabo dedicado**: em vez de compartilhar a estrada pública, a empresa tem uma **pista exclusiva** até a AWS. O **AWS Direct Connect** (DX) é essa conexão física dedicada entre a sua rede e a rede da AWS.
+
+![Diagrama Direct Connect - Internet vs. conexão dedicada](./img/aws-direct-connect/aws-direct-connect-01.png)
+
+| | **Site-to-Site VPN** | **Direct Connect** |
+|---|---|---|
+| Meio | Internet pública (com túnel IPsec) | Fibra **dedicada** + backbone da AWS |
+| Tempo para ficar pronto | **Minutos** | **Semanas a meses** |
+| Banda | ~1,25 Gbps por túnel | 50 Mbps a **400 Gbps** (e mais com LAG) |
+| Latência | Variável | **Estável e previsível** |
+| Criptografia | Sim (IPsec) | **Não**, por padrão (ver [Criptografia](#criptografia)) |
+| Custo | Baixo (por hora + data transfer de internet) | Porta por hora + data transfer **mais barato** que o da internet |
 
 [↑ Índice](#índice)
 
 ### O que é o Direct Connect
 
-<!-- TODO: DX locations, tempo de provisionamento -->
+**Como a conexão física funciona:**
+
+![Diagrama Direct Connect - Conexão física: data center, DX location e Region](./img/aws-direct-connect/aws-direct-connect-02.png)
+
+- **Direct Connect location:** um prédio de **colocation** (data center neutro, como Equinix ou Ascenty) onde a AWS tem roteadores próprios, numa área cercada chamada ***cage***. Cada Region tem várias locations associadas, e elas ficam **fora** dos data centers da AWS.
+- **Cross-connect:** o **cabo de fibra** que liga, dentro da location, o seu roteador (ou o de um parceiro) à porta do roteador da AWS. É feito pela própria colocation.
+- **Última milha:** se a sua empresa **não tem equipamento** na location (o caso mais comum), uma **operadora** ou **parceiro AWS** leva um circuito do seu data center até lá.
+- **Backbone da AWS:** da location em diante, o tráfego segue pela rede privada global da AWS até as Regions.
+
+**Como pedir uma conexão** (por isso leva tempo):
+
+1. No console, você pede a conexão escolhendo a **location** e a **velocidade**.
+2. A AWS reserva uma porta e emite a **LOA-CFA** (*Letter of Authorization – Connecting Facility Assignment*), um documento que autoriza a ligação naquela porta.
+3. Você entrega a LOA-CFA à colocation (ou ao parceiro), que faz o **cross-connect**.
+4. Com o cabo ligado, você cria as **virtual interfaces** e configura o **BGP** no seu roteador.
+
+O processo leva **semanas a meses**, principalmente pela última milha. Se a conectividade é necessária **antes**, a resposta da prova é **Site-to-Site VPN** enquanto o Direct Connect não fica pronto.
+
+**Requisitos do seu roteador:** fibra **monomodo**, suporte a **BGP** (com autenticação MD5) e a **VLANs 802.1Q** (marcação que permite dividir um cabo em várias redes lógicas, usada pelas VIFs a seguir).
+
+**Custo:**
+
+- **por hora de porta** (varia com a velocidade);
+- **data transfer out** (da AWS para o data center) com preço por GB **menor** que o de saída para a internet;
+- **data transfer in** (para a AWS) é **gratuito**;
+- além disso, os custos da operadora ou do parceiro (última milha, cross-connect).
+
+**Monitoramento:** métricas do CloudWatch por conexão (`ConnectionState`, `ConnectionBpsEgress`, `ConnectionBpsIngress`, erros) e por VIF. O **teste de failover** do console derruba temporariamente as sessões BGP de uma VIF para validar que o caminho reserva funciona.
 
 [↑ Índice](#índice)
 
 ### Virtual Interfaces (VIF)
 
-<!-- TODO: public, private, transit -->
+Uma conexão física é só um "cabo". Para usá-lo, você cria **virtual interfaces** (VIFs): **conexões lógicas** dentro do cabo, cada uma com a sua **VLAN** (o número que separa o tráfego de cada VIF no mesmo cabo) e a sua própria **sessão BGP**. É como dividir uma rodovia em faixas com destinos diferentes.
+
+![Diagrama Direct Connect - Private, public e transit VIF](./img/aws-direct-connect/aws-direct-connect-03.png)
+
+| VIF | Para onde vai | Endereços | Uso típico |
+|---|---|---|---|
+| **Private VIF** | Um **VGW** (uma VPC, na Region da location) ou um **Direct Connect Gateway** (VPCs de várias Regions e contas) | IPs **privados** | Acessar recursos das VPCs |
+| **Public VIF** | Os **endpoints públicos** da AWS (S3, DynamoDB, SQS, APIs...) em **todas as Regions** | IPs **públicos** (seus ou fornecidos pela AWS) | Acessar serviços públicos da AWS sem passar pela internet; **base para VPN sobre DX** |
+| **Transit VIF** | Um **Direct Connect Gateway** associado a **Transit Gateways** | IPs **privados** | Acessar **muitas VPCs** através do Transit Gateway |
+
+Detalhes que caem na prova:
+
+- **A public VIF não dá acesso à internet.** Ela só alcança os prefixos **da AWS**. Pela BGP, a AWS anuncia os prefixos públicos dela, e você controla o alcance com **BGP communities** (marcações nos anúncios): `7224:9100` (só a Region local), `7224:9200` (o continente) e `7224:9300` (global).
+- **Limites por conexão dedicada:** até **50** VIFs public e private e até **4** transit VIFs. Uma **hosted connection** tem **1** VIF.
+- **MTU:** private VIF suporta *jumbo frames* de **9001** bytes, e transit VIF de **8500** bytes. Quadros maiores reduzem o overhead em transferências grandes.
+- **Hosted VIF:** o dono de uma conexão pode criar uma VIF e **entregá-la a outra conta** AWS. É assim que um parceiro ou a conta de rede de uma empresa compartilha a mesma conexão física.
 
 [↑ Índice](#índice)
 
 ### Tipos de conexão
 
-<!-- TODO: dedicated vs. hosted -->
+![Diagrama Direct Connect - Dedicated vs. hosted connection](./img/aws-direct-connect/aws-direct-connect-04.png)
+
+| | **Dedicated connection** | **Hosted connection** |
+|---|---|---|
+| O que é | Uma **porta física exclusiva** no roteador da AWS | Uma **fatia** da conexão de um **parceiro AWS Direct Connect** |
+| Velocidades | **1, 10, 100 ou 400 Gbps** | **50 Mbps a 25 Gbps** |
+| Como pedir | Diretamente à **AWS**, no console | Ao **parceiro**, que cria a conexão na sua conta (você aceita) |
+| VIFs | Até 50 (+4 transit) | **1** |
+| LAG e MACsec | Sim | Não |
+| Mudar a velocidade | Nova conexão | Pedir ao parceiro |
+| Tempo | Mais demorado | Geralmente mais rápido (o parceiro já está na location) |
+
+**Como escolher na prova:** banda **abaixo de 1 Gbps** ou pressa → **hosted**. **Muitas VIFs**, LAG, MACsec ou banda muito alta → **dedicated**.
 
 [↑ Índice](#índice)
 
 ### Criptografia
 
-<!-- TODO: VPN sobre DX, MACsec -->
+O Direct Connect é **privado** (só o seu tráfego passa pela sua porta), mas **não é criptografado**. Quem tiver acesso físico aos cabos ou equipamentos no caminho poderia, em tese, ler os pacotes. Muitas aplicações já usam **TLS**, mas quando a exigência é criptografar **todo** o tráfego de rede, há três opções:
+
+![Diagrama Direct Connect - Criptografia: VPN sobre DX e MACsec](./img/aws-direct-connect/aws-direct-connect-05.png)
+
+- **IPsec VPN sobre public VIF:** uma [Site-to-Site VPN](#aws-site-to-site-vpn) normal, cujos túneis vão até os **IPs públicos** do VGW ou do Transit Gateway. A diferença é que esses IPs são alcançados **pela public VIF**, e não pela internet. É a resposta clássica da prova: **"DX com criptografia" → VPN sobre public VIF**.
+- **Private IP VPN sobre transit VIF:** túneis IPsec com **IPs privados**, dentro de uma transit VIF, terminando em um **Transit Gateway**. Dispensa a public VIF (e os IPs públicos), o que agrada a equipes de segurança.
+- **MACsec** (IEEE 802.1AE): criptografia na **camada 2** (enlace), feita pelo **hardware** do seu roteador e do roteador AWS, em **velocidade de linha**, sem perda de banda. Só em conexões **dedicadas** de **10, 100 ou 400 Gbps**, em locations compatíveis, e o seu roteador precisa suportar.
+
+Diferenças importantes:
+
+- A **VPN** criptografa de **ponta a ponta** (do seu roteador até o VGW/TGW), mas fica limitada à banda dos túneis (~1,25 Gbps cada; mais banda com **ECMP** no Transit Gateway).
+- O **MACsec** usa a banda toda, mas criptografa **só o enlace** entre o seu roteador e o da AWS na location.
 
 [↑ Índice](#índice)
 
 ### Link Aggregation Groups (LAG)
 
-<!-- TODO -->
+Uma **LAG** junta várias conexões dedicadas em **uma conexão lógica**, usando o protocolo **LACP** (*Link Aggregation Control Protocol*). Exemplo: 4 conexões de 10 Gbps viram 1 conexão de 40 Gbps, e as VIFs são criadas **na LAG**.
+
+![Diagrama Direct Connect - Link Aggregation Group](./img/aws-direct-connect/aws-direct-connect-06.png)
+
+- **Regras:** todas as conexões com a **mesma velocidade**, na **mesma location** e terminando no **mesmo dispositivo** da AWS. Até **4** conexões de 1 ou 10 Gbps, ou **2** de 100 ou 400 Gbps.
+- **Minimum links:** o número mínimo de conexões ativas para a LAG continuar no ar. Se ficar abaixo disso, a **LAG inteira** é desativada, e o BGP leva o tráfego para outro caminho (outra LAG ou location). Isso evita que 40 Gbps de tráfego sejam espremidos em uma única conexão de 10 Gbps.
+- **A LAG aumenta a banda, mas não é alta disponibilidade.** Como tudo fica na mesma location e no mesmo dispositivo AWS, uma falha da location ou do dispositivo derruba a LAG inteira. Para resiliência, ver [Alta disponibilidade](#alta-disponibilidade).
 
 [↑ Índice](#índice)
 
 ### Direct Connect Gateway
 
-<!-- TODO: multi-região, integração com Transit Gateway, SiteLink -->
+Sem nada a mais, uma **private VIF** só alcança **um VGW**, de **uma VPC**, na **Region associada à location**. Uma empresa com VPCs em várias Regions e contas precisaria de uma VIF para cada uma.
+
+O **Direct Connect Gateway** (DXGW) resolve isso. É um recurso **global** que fica entre as VIFs e os gateways das VPCs:
+
+![Diagrama Direct Connect - Direct Connect Gateway com VGWs e Transit Gateways em várias Regions](./img/aws-direct-connect/aws-direct-connect-07.png)
+
+- **Private VIF → DXGW → VGWs:** uma única VIF alcança VGWs de **qualquer Region** (exceto China) e de **outras contas** (a conta dona do VGW aceita a associação).
+- **Transit VIF → DXGW → Transit Gateways:** cada DXGW pode se associar a até **6** Transit Gateways (em Regions diferentes), e cada Transit Gateway conecta centenas de VPCs. É o desenho padrão de empresas grandes (ver [Transit Gateway: integração com Direct Connect e VPN](#integração-com-direct-connect-e-vpn)).
+- **Allowed prefixes:** em cada associação, você define quais CIDRs da AWS são **anunciados** ao data center (por exemplo, um resumo `10.0.0.0/8` em vez de cada VPC).
+- **O DXGW não é um roteador de trânsito:**
+  - VPCs associadas ao mesmo DXGW **não** conversam entre si através dele (para isso, Transit Gateway ou peering);
+  - dois data centers ligados ao mesmo DXGW **não** conversam entre si através dele (a menos que o **SiteLink** esteja ligado);
+  - os CIDRs das VPCs associadas **não podem se sobrepor**.
+
+**SiteLink:** usa o **backbone global da AWS** como uma **WAN privada** entre os seus escritórios e data centers. O tráfego vai de uma DX location a outra pelo caminho mais curto, **sem passar por nenhuma Region ou VPC**.
+
+![Diagrama Direct Connect - SiteLink entre escritórios](./img/aws-direct-connect/aws-direct-connect-08.png)
+
+- É ligado **por VIF** (private ou transit) conectada a um DXGW.
+- Cobrança **por hora** (por VIF com SiteLink) e **por GB** trafegado entre locations.
+- É uma alternativa a contratar links MPLS ou internacionais entre os sites. Na prova: **"conectar filiais em continentes diferentes usando a rede da AWS, sem passar pelas VPCs" → SiteLink**.
 
 [↑ Índice](#índice)
 
 ### Alta disponibilidade
 
-<!-- TODO: resiliência máxima, VPN de backup -->
+Uma conexão Direct Connect é **um cabo**, em **um prédio**, em **um roteador** de cada lado. Qualquer um desses pontos pode falhar: rompimento de fibra, queda de energia na location, manutenção no roteador. Por isso a AWS publica modelos de resiliência (o *Direct Connect Resiliency Toolkit*, que guia a criação deles no console):
+
+![Diagrama Direct Connect - Modelos de alta disponibilidade](./img/aws-direct-connect/aws-direct-connect-09.png)
+
+| Modelo | Desenho | Protege contra | SLA |
+|---|---|---|---|
+| **Desenvolvimento e teste** | 1 conexão, 1 location | Nada | Sem SLA de resiliência |
+| **Alta resiliência** | 1 conexão em cada uma de **2 locations** | Falha de uma location inteira | **99,9%** |
+| **Resiliência máxima** | **2 conexões** em cada uma de **2 locations**, em **dispositivos AWS separados** (e, idealmente, 2 data centers) | Falha de location, de dispositivo e de conexão | **99,99%** |
+| **DX + VPN de backup** | 1 (ou mais) conexão DX + **Site-to-Site VPN** | Falha do DX, com banda reduzida | — |
+
+**Como o failover funciona:** tudo depende do **BGP**. Quando um caminho cai, a sessão BGP dele cai junto, as rotas são retiradas e o tráfego vai para o caminho que sobrou.
+
+- **Detecção rápida:** por padrão, o BGP pode levar até ~90 segundos para perceber uma falha. Com **BFD** (*Bidirectional Forwarding Detection*, um "batimento cardíaco" a cada fração de segundo entre os roteadores), a detecção cai para menos de 1 segundo. A AWS já ativa o BFD do lado dela; você precisa ativar no seu roteador.
+- **DX vs. VPN para o mesmo prefixo:** a AWS sempre prefere o **Direct Connect** (ver a [ordem de preferência de rotas](#roteamento-estático-vs-dinâmico-bgp)). A VPN só carrega tráfego se o DX cair. Atenção: anuncie pela VPN prefixos **iguais ou menos específicos** que os do DX; um prefixo mais específico pela VPN venceria pelo *longest prefix match*.
+- **Ativo/passivo entre duas conexões DX:**
+  - para o tráfego **do data center para a AWS**, o seu roteador escolhe o caminho (por exemplo, com *local preference*);
+  - para o tráfego **da AWS para o data center**, você influencia a AWS com **AS_PATH prepending** (o caminho reserva parece mais longo) ou com as **communities de local preference** da AWS: `7224:7100` (baixa), `7224:7200` (média) e `7224:7300` (alta).
+- **VPN de backup: custo × banda.** É muito mais barata que uma segunda conexão DX, mas tem banda menor (~1,25 Gbps por túnel) e latência variável. Serve quando a aplicação **tolera** desempenho pior durante a falha.
 
 [↑ Índice](#índice)
 
 ### Dicas para a prova
 
-<!-- TODO -->
+- "Conexão com **latência consistente**, **banda dedicada** e **sem passar pela internet**" → **Direct Connect**.
+- "Precisa de conectividade **imediatamente**, mas o Direct Connect leva semanas" → **Site-to-Site VPN** agora, Direct Connect depois (e a VPN vira backup).
+- "Transferir **dezenas de TB** com frequência entre o data center e a AWS, reduzindo custo de transferência" → **Direct Connect** (data transfer out mais barato e banda estável).
+- "Acessar **S3/DynamoDB** (endpoints públicos) pelo Direct Connect, sem internet" → **public VIF**. Para acesso **privado** ao S3 via DX, **interface endpoint** do S3 alcançado por **private/transit VIF**.
+- "Acessar VPCs em **várias Regions** e **contas** com uma única conexão" → **Direct Connect Gateway** (private VIF para VGWs, ou transit VIF para Transit Gateways).
+- "Centenas de VPCs acessíveis pelo Direct Connect" → **transit VIF + DX Gateway + Transit Gateway**.
+- "Criptografar o tráfego do Direct Connect" → **IPsec VPN sobre public VIF** (ou **Private IP VPN** sobre transit VIF). "Criptografia em **velocidade de linha**, 10/100/400 Gbps" → **MACsec**.
+- "Banda **abaixo de 1 Gbps** ou provisionamento rápido via parceiro" → **hosted connection**.
+- "Mais banda que uma única conexão" → **LAG** (mesma velocidade, mesma location). "LAG deve desligar se a capacidade cair demais" → **minimum links**.
+- "Resiliência **máxima** / SLA de **99,99%**" → **2 conexões em cada uma de 2 locations**, em dispositivos separados. "Resistir à falha de **uma location**" → conexões em **2 locations** (99,9%).
+- "Backup de **baixo custo** para o Direct Connect" → **Site-to-Site VPN** com BGP (o DX é preferido; a VPN assume na falha).
+- "Failover lento entre conexões DX" → habilitar **BFD** no roteador do cliente.
+- "Preferir uma conexão DX sobre outra para o tráfego **vindo da AWS**" → **AS_PATH prepending** ou **communities de local preference** (`7224:7300` alta).
+- "Limitar a public VIF aos serviços **da Region local**" → BGP community `7224:9100`.
+- "Escritórios em **continentes diferentes** se comunicando pelo backbone da AWS, sem passar pelas VPCs" → **SiteLink**.
+- "VPC A e VPC B associadas ao mesmo DX Gateway não se comunicam" → comportamento **esperado**: o DXGW não é transitivo. Usar Transit Gateway ou peering.
 
 [↑ Índice](#índice)
 
@@ -1008,25 +1514,141 @@ O **AWS PrivateLink** é a tecnologia por trás dos interface endpoints, e ela n
 
 ### O que são os VPC Flow Logs
 
-<!-- TODO: níveis (VPC, subnet, ENI), destinos (S3, CloudWatch Logs, Firehose) -->
+**Contexto:** quando algo não conecta ("a aplicação não alcança o banco", "o parceiro não consegue acessar a API"), ou quando a segurança pergunta "quem acessou esta instância ontem à noite?", é preciso saber **que tráfego passou pela rede**. Em um data center, a equipe de rede olha os logs do firewall ou dos roteadores. Na VPC, não há equipamento para acessar: a resposta são os **VPC Flow Logs**.
+
+A palavra-chave é **fluxo** (*flow*): uma conversa identificada por **origem, destino, portas e protocolo** (ex: `203.0.113.12:49152 → 10.0.1.20:22 via TCP`). O flow log registra um **resumo** de cada fluxo em uma janela de tempo: quantos pacotes e bytes passaram e se o tráfego foi **aceito ou rejeitado**.
+
+> **Obs:** pense numa **conta de telefone detalhada**: ela mostra quem ligou para quem, quando e por quanto tempo, mas **não grava a conversa**. O flow log também **nunca registra o conteúdo** dos pacotes. Para capturar o conteúdo, a ferramenta é o [Traffic Mirroring](#traffic-mirroring).
+
+![Diagrama VPC Flow Logs - Níveis de captura e destinos](./img/vpc-flow-logs/vpc-flow-logs-01.png)
+
+**Onde ligar (nível):**
+
+- **VPC:** registra todas as ENIs da VPC.
+- **Subnet:** registra todas as ENIs da subnet.
+- **ENI:** registra uma interface específica.
+
+O flow log é sempre coletado **por ENI**. Ligar na VPC ou na subnet só aplica a configuração a todas as ENIs dela, inclusive as criadas depois. Também valem para as ENIs que a AWS cria por você: **NAT Gateway, ELB, RDS, Lambda em VPC, VPC endpoints**. O **Transit Gateway** tem flow logs próprios, com o mesmo formato.
+
+**Configurações:**
+
+- **Filtro:** `ACCEPT` (só aceito), `REJECT` (só rejeitado) ou `ALL`.
+- **Intervalo de agregação:** **10 minutos** (padrão) ou **1 minuto**. Os registros não são em tempo real: chegam ao destino alguns minutos depois.
+- **Destinos:**
+  - **CloudWatch Logs:** consultas rápidas (Logs Insights), metric filters e alarmes; mais caro para grandes volumes;
+  - **S3:** armazenamento barato e de longo prazo, em texto ou **Parquet** (formato colunar, menor e mais rápido de consultar), com partições por hora; consultas com **Athena**;
+  - **Amazon Data Firehose:** entrega quase em tempo real para OpenSearch, ferramentas de terceiros (Splunk, Datadog) ou **outra conta**.
+- **Formato:** o padrão (versão 2) ou um **formato customizado** com campos extras (ver abaixo).
+
+**O que não aparece nos flow logs:**
+
+- tráfego para o **DNS da Amazon** (Route 53 Resolver);
+- consultas ao **metadata da instância** (`169.254.169.254`) e ao **Time Sync Service** (`169.254.169.123`);
+- DHCP e ativação de licença do Windows;
+- tráfego para o **IP reservado do roteador** da VPC.
+
+Para registrar consultas DNS, use os **Route 53 Resolver query logs**.
+
+**Custo:** cobrança por **GB de log gerado** (como *vended logs*) e pelo armazenamento no destino. Ligar `ALL` em uma VPC grande, com destino CloudWatch Logs, pode ficar caro. S3 com Parquet costuma ser o mais econômico.
 
 [↑ Índice](#índice)
 
 ### Sintaxe e troubleshooting de security groups e NACLs
 
-<!-- TODO -->
+**Formato padrão (versão 2):** cada linha é um registro, com os campos separados por espaço:
+
+![Diagrama VPC Flow Logs - Anatomia de um registro](./img/vpc-flow-logs/vpc-flow-logs-02.png)
+
+```
+version account-id interface-id srcaddr dstaddr srcport dstport protocol packets bytes start end action log-status
+2 123456789012 eni-0a1b2c3d 203.0.113.12 10.0.1.20 49152 22 6 20 4249 1735660800 1735660860 REJECT OK
+```
+
+Campos que mais caem na prova:
+
+- **srcaddr / dstaddr** e **srcport / dstport:** quem falou com quem, em qual porta. A porta alta do lado do cliente (49152) é uma **porta efêmera**, escolhida pelo sistema operacional para receber a resposta (ver [Segurança: security groups e NACLs](#segurança-security-groups-e-nacls)).
+- **protocol:** número do protocolo IP: **6 = TCP**, **17 = UDP**, **1 = ICMP** (ping).
+- **action:** **ACCEPT** ou **REJECT**, a decisão dos **security groups e NACLs**.
+- **log-status:**
+  - **OK**: registro normal;
+  - **NODATA**: não houve tráfego na janela;
+  - **SKIPDATA**: registros perdidos por erro ou limite interno.
+
+Com o **formato customizado** (versões 3 a 5), você escolhe os campos e pode incluir:
+
+- **vpc-id, subnet-id, instance-id**;
+- **tcp-flags**: SYN, FIN, RST; muitos SYN sem resposta indicam uma varredura de portas;
+- **pkt-srcaddr / pkt-dstaddr**: os IPs **originais** do pacote, essenciais em NAT Gateway e load balancers;
+- **flow-direction**: ingress ou egress;
+- **traffic-path**: por onde o tráfego saiu (IGW, NAT, TGW, gateway endpoint...);
+- **pkt-src-aws-service / pkt-dst-aws-service**: indica se o outro lado é um serviço AWS, como S3 ou DynamoDB.
+
+**Troubleshooting: o problema está no security group ou na NACL?**
+
+O flow log mostra **que** o tráfego foi rejeitado, mas não **qual** controle rejeitou. Para descobrir, lembre a diferença entre os dois:
+
+- **Security group é stateful:** se a requisição de entrada foi permitida, a resposta sai **automaticamente**, sem regra de saída.
+- **NACL é stateless:** a entrada e a saída são avaliadas **separadamente**, e a resposta precisa de uma regra própria (normalmente as portas efêmeras 1024-65535).
+
+![Diagrama VPC Flow Logs - Diagnóstico de security group vs. NACL](./img/vpc-flow-logs/vpc-flow-logs-03.png)
+
+| O que o flow log mostra | Conclusão |
+|---|---|
+| Requisição de **entrada ACCEPT** e resposta de **saída REJECT** | **NACL** (de saída) bloqueando a resposta. Um SG nunca bloquearia a resposta de uma conexão aceita |
+| Requisição de **entrada REJECT** | **Security group** ou **NACL de entrada**. Verifique os dois |
+| Requisição de **saída ACCEPT** e resposta de **entrada REJECT** (instância iniciando a conexão) | **NACL** (de entrada) bloqueando a resposta |
+| Nenhum registro do fluxo | O tráfego **não chegou** à ENI: rota errada, DNS, tráfego fora do escopo do flow log ou o filtro de captura excluindo |
+
+> **Obs:** para apontar **exatamente** qual componente bloqueia (SG, NACL, rota, gateway), sem esperar tráfego real, use o [Reachability Analyzer](#reachability-analyzer). O flow log mostra o que **aconteceu**; o Reachability Analyzer mostra o que **aconteceria** e por quê.
 
 [↑ Índice](#índice)
 
 ### Arquiteturas de análise
 
-<!-- TODO: Athena, CloudWatch Contributor Insights, flow logs com NAT Gateway -->
+**Flow logs do NAT Gateway e os campos pkt-\***
+
+Um caso clássico é descobrir **quem gera o tráfego** que passa pelo NAT Gateway. Ele cobra por GB processado, e a conta às vezes sobe sem explicação. O problema é que, na ENI do NAT, o `srcaddr` e o `dstaddr` mostram o **próprio NAT** em parte dos registros. Os campos **pkt-srcaddr / pkt-dstaddr** mostram os IPs reais do pacote:
+
+![Diagrama VPC Flow Logs - Flow logs do NAT Gateway com pkt-srcaddr e pkt-dstaddr](./img/vpc-flow-logs/vpc-flow-logs-04.png)
+
+- Somando os bytes por **IP interno**, você descobre as instâncias que mais usam o NAT.
+- Com **pkt-dst-aws-service** = `S3` ou `DYNAMODB`, você encontra tráfego que deveria usar um **gateway endpoint gratuito** e está pagando processamento no NAT (ver [NAT Gateway vs. VPC endpoints](#nat-gateway-vs-vpc-endpoints)).
+
+**Formas de analisar os flow logs:**
+
+![Diagrama VPC Flow Logs - Arquiteturas de análise](./img/vpc-flow-logs/vpc-flow-logs-05.png)
+
+| Necessidade | Arquitetura |
+|---|---|
+| Análise **histórica**, grandes volumes, **baixo custo** | Flow logs no **S3** (Parquet + partições por hora) → consultas SQL no **Athena** → dashboards no **QuickSight** |
+| Investigação **rápida** de um problema | **CloudWatch Logs Insights** (consultas sobre os logs recentes) |
+| **"Quem mais"** em tempo quase real (top talkers, IPs mais rejeitados) | **CloudWatch Contributor Insights** sobre o log group |
+| **Alertar** sobre um padrão (ex: muitos REJECT na porta 22) | **Metric filter** no CloudWatch Logs → **alarme** → **SNS** |
+| Ferramenta de busca ou **SIEM** (Splunk, Datadog, OpenSearch) | **Amazon Data Firehose** → OpenSearch ou parceiro |
+| Centralizar logs de **várias contas** | Flow logs entregues em um **bucket S3** (ou Firehose) de uma **conta de log** central |
+
+Outros serviços que usam flow logs:
+
+- **GuardDuty:** analisa flow logs, CloudTrail e DNS por um **fluxo próprio e independente**. Ele **não precisa** que você habilite flow logs, e habilitá-los não muda nada para ele.
+- **Amazon Security Lake:** coleta flow logs de toda a organização e os normaliza no formato **OCSF** (padrão aberto de eventos de segurança).
+- **Amazon Detective:** usa flow logs para investigar incidentes.
 
 [↑ Índice](#índice)
 
 ### Dicas para a prova
 
-<!-- TODO -->
+- "Registrar o tráfego **aceito e rejeitado** de uma VPC, subnet ou instância" → **VPC Flow Logs** (nível VPC, subnet ou ENI).
+- "Ver o **conteúdo** dos pacotes" → **Traffic Mirroring**, não flow logs (flow logs só têm metadados).
+- "Entrada **ACCEPT** e saída **REJECT** para o mesmo fluxo" → **NACL** bloqueando a resposta (NACL é stateless; libere as portas efêmeras).
+- "Analisar flow logs de **meses** com o menor custo" → entregar no **S3** em **Parquet** com partições e consultar com **Athena**.
+- "Alertar quando houver muitas conexões rejeitadas em uma porta" → flow logs no **CloudWatch Logs** + **metric filter** + **alarme**.
+- "Identificar as instâncias que mais geram tráfego" → **CloudWatch Contributor Insights** (ou Athena).
+- "Descobrir quais instâncias geram o custo do **NAT Gateway**" → flow logs da ENI do NAT com **pkt-srcaddr/pkt-dstaddr** (formato customizado).
+- "Tráfego para S3 passando pelo NAT Gateway" → identificar com flow logs (**pkt-dst-aws-service**) e criar um **gateway endpoint**.
+- "Enviar flow logs para um **SIEM** de terceiros ou para **outra conta**" → **Amazon Data Firehose** (ou S3 central).
+- "Flow logs não mostram as consultas **DNS**" → comportamento esperado: usar **Route 53 Resolver query logs**.
+- "Precisa habilitar flow logs para o **GuardDuty** funcionar?" → **não**, o GuardDuty tem fonte própria.
+- "Ver o tráfego entre VPCs que passa pelo hub" → **Transit Gateway Flow Logs**.
 
 [↑ Índice](#índice)
 
@@ -1176,7 +1798,11 @@ Resumo das comparações que mais aparecem nas questões. Os detalhes estão nas
 | Bucket só acessível por uma VPC / bucket policy por IP parou de funcionar / perímetro de dados | [Endpoint policy, `aws:SourceVpce`, `aws:SourceVpc`](#vpc-endpoint-policies) |
 | Expor um serviço a muitas VPCs ou contas, com CIDRs sobrepostos, sem acesso à rede do cliente | [AWS PrivateLink](#aws-privatelink-vpc-endpoint-services) |
 | S3 a partir do on-premises / endpoints centralizados / outra Region | [Interface endpoint, VPC compartilhada, private hosted zones](#acesso-cross-region-e-on-premises) |
-| <!-- TODO: VPC Lattice --> | |
+| Microsserviços em muitas contas/VPCs, com CIDRs sobrepostos, sem peering/TGW/load balancers | **Amazon VPC Lattice** |
+| Autorizar chamadas entre serviços por identidade IAM, caminho ou método | **Auth policies** do VPC Lattice (SigV4) |
+| Canary, blue/green ou migração gradual sem mudar o cliente | VPC Lattice com **target groups ponderados** |
+| Banco RDS ou recurso TCP de outra conta junto com os services | **Resource configuration** + resource gateway na service network |
+| Clientes on-premises chamando services do VPC Lattice | **Service network endpoint** |
 
 [↑ Índice](#índice)
 
@@ -1184,7 +1810,28 @@ Resumo das comparações que mais aparecem nas questões. Os detalhes estão nas
 
 | Pergunta do cenário | Solução |
 |---|---|
-| <!-- TODO --> | |
+| Conectar o data center à VPC rápido e barato, pela internet, com criptografia | **Site-to-Site VPN** (túneis IPsec) |
+| VPN para várias VPCs com uma única conexão | VPN como attachment do **Transit Gateway** |
+| VPN sem ponto único de falha do lado do cliente | **2 customer gateway devices** + 2 VPN connections (4 túneis) + **BGP** |
+| Failover automático entre túneis ou rotas on-premises que mudam | Roteamento dinâmico com **BGP** + **route propagation** |
+| VPN com mais de 1,25 Gbps | Várias VPNs no Transit Gateway com **ECMP** |
+| VPN com latência alta e instável (data center longe da Region) | **Accelerated Site-to-Site VPN** (Transit Gateway, definida na criação) |
+| Filiais se comunicando entre si pela AWS, com baixo custo | **AWS VPN CloudHub** (VGW + ASNs únicos) ou Transit Gateway |
+| Backup de baixo custo para o Direct Connect | **Site-to-Site VPN** com BGP |
+| Funcionários remotos acessando recursos privados da VPC | **AWS Client VPN** (OpenVPN/TLS) |
+| Usuários remotos autenticados pelo AD ou pelo IdP corporativo, com acesso por grupo | Client VPN com **AD** ou **SAML** + **authorization rules** por grupo |
+| Usuários remotos acessando VPCs pareadas, on-premises ou várias VPCs | Client VPN com rotas no endpoint + authorization rules (+ Transit Gateway) |
+| Só o tráfego da AWS deve passar pela VPN do usuário | Client VPN com **split tunnel** |
+| Acesso a aplicações internas sem VPN, com identidade e postura do dispositivo (zero trust) | **AWS Verified Access** |
+| Conexão com latência consistente, banda dedicada e sem internet | **AWS Direct Connect** |
+| Conectividade imediata enquanto o Direct Connect é provisionado | **Site-to-Site VPN** (depois vira backup) |
+| Acessar S3/DynamoDB (endpoints públicos) pelo Direct Connect | **Public VIF** |
+| Uma conexão DX para VPCs de várias Regions e contas | **Direct Connect Gateway** (private VIF → VGWs ou transit VIF → Transit Gateways) |
+| Criptografar o tráfego do Direct Connect | **IPsec VPN sobre public VIF** / Private IP VPN; **MACsec** em velocidade de linha |
+| Banda abaixo de 1 Gbps ou provisionamento rápido via parceiro | **Hosted connection** |
+| Mais banda que uma conexão, na mesma location | **LAG** (+ minimum links) |
+| SLA de 99,99% no Direct Connect | **Resiliência máxima**: 2 conexões em cada uma de 2 locations |
+| Filiais em continentes diferentes pelo backbone da AWS | **SiteLink** |
 
 [↑ Índice](#índice)
 
@@ -1192,6 +1839,11 @@ Resumo das comparações que mais aparecem nas questões. Os detalhes estão nas
 
 | Pergunta do cenário | Solução |
 |---|---|
-| <!-- TODO --> | |
+| Registrar o tráfego aceito e rejeitado de VPC, subnet ou ENI | **VPC Flow Logs** |
+| Entrada ACCEPT e resposta REJECT no flow log | **NACL** bloqueando a resposta (stateless, portas efêmeras) |
+| Analisar flow logs históricos com baixo custo | Flow logs no **S3** (Parquet, partições) + **Athena** |
+| Alertar sobre conexões rejeitadas / top talkers | CloudWatch Logs + **metric filter/alarme** / **Contributor Insights** |
+| Descobrir quem gera o custo do NAT Gateway | Flow logs do NAT com **pkt-srcaddr/pkt-dstaddr** |
+| <!-- TODO: diagnóstico, inspeção e custos --> | |
 
 [↑ Índice](#índice)
