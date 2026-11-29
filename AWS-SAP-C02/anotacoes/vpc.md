@@ -37,7 +37,7 @@ tags: [sap-c02, vpc, networking, hybrid-networking, vpc-peering, transit-gateway
 - **Ver também:** [AWS Network Firewall](security.md#aws-network-firewall) · [Route 53 Resolver DNS Firewall](security.md#route-53-resolver-dns-firewall) · [Amazon Route 53](compute-and-load-balancing.md#amazon-route-53) · [Elastic Load Balancing](compute-and-load-balancing.md#elastic-load-balancing-elb) · [AWS Global Accelerator](compute-and-load-balancing.md#aws-global-accelerator) · [DNS híbrido com Route 53 Resolver](compute-and-load-balancing.md#route-53-resolver-dns-híbrido) · [VPC Sharing](identity-and-federation.md#vpc-sharing)
 - **Revisão:** [Qual serviço usar](#revisão-qual-serviço-usar)
 
-> **Mapa mental:** <!-- TODO: link do NotebookLM -->
+> **Mapa mental:** [visão geral dos temas no NotebookLM](https://notebooklm.link.google/6ayNiS7wOXjf) (requer login no Google).
 
 ## Amazon VPC
 
