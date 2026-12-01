@@ -43,7 +43,7 @@ tags: [sap-c02, data-engineering, analytics, big-data, streaming, kinesis, fireh
 - **Ver também:** [Amazon S3](storage.md#amazon-simple-storage-service-s3) · [AWS DataSync](storage.md#aws-datasync) · [AWS Data Exchange](storage.md#aws-data-exchange) · [Amazon DynamoDB](databases.md#amazon-dynamodb) · [Amazon OpenSearch Service](databases.md#amazon-opensearch-service) · [Amazon Timestream](databases.md#amazon-timestream) · [Amazon DocumentDB](databases.md#amazon-documentdb) · [AWS Step Functions](service-communication.md#aws-step-functions) · [Padrões de integração](service-communication.md#padrões-de-integração) · [High Performance Computing](compute-and-load-balancing.md#high-performance-computing-hpc) · [Amazon Security Lake](security.md#amazon-security-lake)
 - **Revisão:** [Qual serviço usar](#revisão-qual-serviço-usar)
 
-> **Mapa mental:** <!-- TODO: link do NotebookLM -->
+> **Mapa mental:** [visão geral dos temas no NotebookLM](https://notebooklm.link.google/7kdhsP2VpAGD) (requer login no Google).
 
 ## Fundamentos de engenharia de dados
 
