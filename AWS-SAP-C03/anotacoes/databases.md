@@ -1,6 +1,6 @@
 ---
 titulo: Databases
-certificacao: AWS Certified Solutions Architect - Professional (SAP-C02)
+certificacao: AWS Certified Solutions Architect - Professional (SAP-C03)
 servicos:
   - Amazon DynamoDB
   - DynamoDB Accelerator (DAX)
@@ -14,16 +14,16 @@ servicos:
   - Amazon RDS Proxy
   - Amazon Aurora
 criado-em: 2026-11-20
-atualizado-em: 2026-11-20
+atualizado-em: 2026-12-01
 revisoes: []           # ex.: [2026-08-30, 2026-09-13]
-tags: [sap-c02, databases, nosql, document, graph, time-series, in-memory, search, relational]
+tags: [sap-c03, databases, nosql, document, graph, time-series, in-memory, search, relational]
 ---
 
 # Databases
 
 > **Escopo:** os bancos de dados gerenciados da AWS por tipo: NoSQL (DynamoDB, DocumentDB, Neptune, Keyspaces), séries temporais (Timestream), em memória (MemoryDB), busca e análise (OpenSearch) e relacionais (RDS e Aurora), com alta disponibilidade, DR, segurança, migração e custo.
 >
-> **Por que cai na prova:** a SAP-C02 cobra a escolha do **banco certo para cada padrão de acesso** (*purpose-built*), arquiteturas de **alta disponibilidade e DR entre regiões** com o RPO/RTO pedidos (Multi-AZ, read replicas, Aurora Global Database, DynamoDB global tables), **escala de leitura e de conexões** (réplicas, DAX, RDS Proxy), **migrações com parada mínima** (DMS, réplicas, blue/green) e **segurança e custo** (KMS, IAM auth, Secrets Manager, on-demand vs. provisionado, Serverless).
+> **Por que cai na prova:** a SAP-C03 cobra a escolha do **banco certo para cada padrão de acesso** (*purpose-built*), arquiteturas de **alta disponibilidade e DR entre regiões** com o RPO/RTO pedidos (Multi-AZ, read replicas, Aurora Global Database, DynamoDB global tables), **escala de leitura e de conexões** (réplicas, DAX, RDS Proxy), **migrações com parada mínima** (DMS, réplicas, blue/green) e **segurança e custo** (KMS, IAM auth, Secrets Manager, on-demand vs. provisionado, Serverless).
 
 ## Índice
 
@@ -32,6 +32,7 @@ tags: [sap-c02, databases, nosql, document, graph, time-series, in-memory, searc
 - **Em memória:** [Amazon MemoryDB](#amazon-memorydb)
 - **Busca e análise:** [Amazon OpenSearch Service](#amazon-opensearch-service)
 - **Relacional:** [Amazon RDS](#amazon-rds) · [Amazon Aurora](#amazon-aurora)
+- **Custo:** [Custo de bancos de dados: compromissos](#custo-de-bancos-de-dados-compromissos)
 - **Revisão:** [Qual serviço usar](#revisão-qual-serviço-usar)
 
 > **Mapa mental:** [visão geral dos temas no NotebookLM](https://notebooklm.link.google/UcSyOwuq56kK) (requer login no Google).
@@ -1237,6 +1238,47 @@ Na prova, o Aurora é a resposta quando o cenário pede **banco relacional com a
 
 [↑ Índice](#índice)
 
+## Custo de bancos de dados: compromissos
+
+### Contexto: pagar menos por uso previsível
+
+Bancos de dados costumam rodar **24 horas por dia** com uso relativamente estável, o que os torna bons candidatos a **descontos por compromisso**: você se compromete a pagar por um consumo mínimo durante um período e, em troca, recebe um preço menor. Até 2025, a única forma era **reservar** capacidade de cada serviço separadamente. Em dezembro de 2025, a AWS lançou os **Database Savings Plans**, que levam aos bancos a mesma flexibilidade que os Compute Savings Plans trouxeram para o EC2.
+
+[↑ Índice](#índice)
+
+### Database Savings Plans × reservas
+
+- **Database Savings Plans:**
+  - compromisso de **gasto por hora** (ex: US$ 10/hora) por **1 ano**;
+  - o desconto se aplica **automaticamente** ao uso elegível de **Aurora, RDS, DynamoDB, ElastiCache, DocumentDB, Neptune, Keyspaces, Timestream e DMS**;
+  - **flexível**: continua valendo ao trocar a **família de instância** (ex: r7g → r8g), a **Region**, o **engine** ou até o **serviço** (ex: modernizar de RDS for Oracle para Aurora PostgreSQL, ou de RDS para DynamoDB);
+  - cobre também **serverless** (Aurora Serverless v2, DynamoDB on-demand);
+  - desconto **de até 35%** (o maior nas opções serverless; em instâncias provisionadas e em capacidade do DynamoDB o desconto é menor).
+- **Reservas por serviço:**
+  - **RDS/Aurora Reserved Instances**, **DynamoDB reserved capacity**, nós reservados do ElastiCache, entre outros;
+  - prazo de **1 ou 3 anos**, presas ao serviço e à configuração;
+  - em geral, **desconto maior** que o Savings Plan, em troca de **menos flexibilidade**.
+- **Não se combinam:** para o mesmo uso, não dá para aplicar Database Savings Plans **e** RI do RDS ou reserved capacity do DynamoDB ao mesmo tempo.
+
+| | Database Savings Plans | Reservas (RI / reserved capacity) |
+|---|---|---|
+| Compromisso | **US$ por hora** | Configuração específica (classe, engine, Region, capacidade) |
+| Prazo | 1 ano | 1 ou 3 anos |
+| Flexibilidade | Troca de instância, Region, engine e **serviço** | Limitada ao serviço e à configuração (RDS tem flexibilidade de tamanho na mesma família) |
+| Cobre serverless | **Sim** | Não (só provisionado) |
+| Melhor para | Ambiente em **modernização ou migração**, várias engines e serviços, uso serverless | Banco **estável** que não vai mudar por 3 anos, maior desconto |
+
+[↑ Índice](#índice)
+
+### Dicas para a prova
+
+- "Reduzir o custo de bancos que vão **migrar de engine ou de serviço** no próximo ano" → **Database Savings Plans**.
+- "Desconto em **Aurora Serverless v2** ou **DynamoDB on-demand** com uso estável" → **Database Savings Plans** (reservas não cobrem serverless).
+- "Banco provisionado **estável por 3 anos**, máximo desconto" → **Reserved Instances** (ou reserved capacity no DynamoDB).
+- "Já existe RI no RDS; comprar também um Database Savings Plan para o mesmo uso" → **não se acumulam** para o mesmo uso.
+
+[↑ Índice](#índice)
+
 ## Revisão: qual serviço usar
 
 Resumo das comparações que mais aparecem nas questões. Os detalhes estão nas seções de cada serviço.
@@ -1256,6 +1298,7 @@ Resumo das comparações que mais aparecem nas questões. Os detalhes estão nas
 | Cache em memória na frente de outro banco | [ElastiCache](caching.md#amazon-elasticache) |
 | Busca textual, logs, busca vetorial | [OpenSearch](#amazon-opensearch-service) |
 | Data warehouse e BI (SQL analítico em grandes volumes) | **Redshift** (analytics) |
+| Desconto por compromisso flexível entre engines, serviços e serverless | [Database Savings Plans](#database-savings-plans--reservas) |
 
 > **Obs:** o **Amazon QLDB** (banco *ledger*, com histórico imutável e verificável criptograficamente) foi **descontinuado** em julho de 2025. A AWS recomenda o **Aurora PostgreSQL** com auditoria (ex: pgAudit e tabelas de histórico). Em questões antigas, "registro imutável e verificável de transações" apontava para o QLDB.
 

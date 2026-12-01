@@ -1,6 +1,6 @@
 ---
 titulo: Monitoring
-certificacao: AWS Certified Solutions Architect - Professional (SAP-C02)
+certificacao: AWS Certified Solutions Architect - Professional (SAP-C03)
 servicos:
   - Amazon CloudWatch (Metrics, Alarms, Dashboards)
   - Amazon CloudWatch Logs
@@ -10,10 +10,11 @@ servicos:
   - AWS X-Ray
   - Amazon EventBridge
   - AWS Health
+  - Monitoramento de IA/ML (Bedrock, AgentCore, SageMaker Model Monitor)
 criado-em: 2026-11-30
-atualizado-em: 2026-11-30
+atualizado-em: 2026-12-01
 revisoes: []           # ex.: [2026-08-30, 2026-09-13]
-tags: [sap-c02, monitoring, observability, cloudwatch, metrics, alarms, dashboards, logs, log-aggregation, cloudwatch-agent, synthetics, application-signals, x-ray, tracing, opentelemetry, eventbridge, aws-health, multi-account]
+tags: [sap-c03, monitoring, observability, cloudwatch, metrics, alarms, dashboards, logs, log-aggregation, cloudwatch-agent, synthetics, application-signals, x-ray, tracing, opentelemetry, eventbridge, aws-health, multi-account]
 ---
 
 # Monitoring
@@ -28,7 +29,7 @@ tags: [sap-c02, monitoring, observability, cloudwatch, metrics, alarms, dashboar
 > - reação a eventos (EventBridge) e eventos da própria AWS (AWS Health);
 > - arquiteturas de monitoramento **multi-conta**.
 >
-> **Por que cai na prova:** a SAP-C02 cobra o desenho de soluções **operáveis**:
+> **Por que cai na prova:** a SAP-C03 cobra o desenho de soluções **operáveis**:
 >
 > - **detectar problemas** antes do cliente (alarmes, canaries);
 > - **reagir automaticamente** (alarme → Auto Scaling, recover, Lambda; EventBridge → remediação);
@@ -42,7 +43,8 @@ tags: [sap-c02, monitoring, observability, cloudwatch, metrics, alarms, dashboar
 - **Fundamentos:** [Fundamentos de observabilidade](#fundamentos-de-observabilidade)
 - **CloudWatch:** [Métricas](#amazon-cloudwatch-métricas) · [Alarmes](#amazon-cloudwatch-alarmes) · [Dashboards](#amazon-cloudwatch-dashboards) · [Logs](#amazon-cloudwatch-logs) · [CloudWatch Agent](#cloudwatch-agent) · [Synthetics](#cloudwatch-synthetics) · [Insights e Application Signals](#cloudwatch-insights-e-application-signals)
 - **Rastreamento e eventos:** [AWS X-Ray](#aws-x-ray) · [EventBridge para monitoramento](#eventbridge-para-monitoramento) · [AWS Health](#aws-health)
-- **Arquitetura:** [Monitoramento multi-conta](#monitoramento-multi-conta)
+- **Arquitetura:** [Monitoramento multi-conta](#monitoramento-multi-conta) · [Remediação com limites de segurança](#remediação-com-limites-de-segurança)
+- **Cargas específicas e custo:** [Monitoramento de IA e ML](#monitoramento-de-cargas-de-ia-e-ml) · [Observabilidade com custo controlado](#observabilidade-com-custo-controlado)
 - **Ver também:** [Amazon EventBridge](service-communication.md#amazon-eventbridge) · [AWS CloudTrail](security.md#aws-cloudtrail) · [AWS Config](security.md#aws-config) · [Amazon GuardDuty](security.md#amazon-guardduty) · [AWS Security Hub](security.md#aws-security-hub) · [VPC Flow Logs](vpc.md#vpc-flow-logs) · [Amazon Data Firehose](data-engineering.md#amazon-data-firehose) · [Amazon Athena](data-engineering.md#amazon-athena) · [Amazon OpenSearch Service](databases.md#amazon-opensearch-service)
 - **Revisão:** [Qual serviço usar](#revisão-qual-serviço-usar)
 
@@ -617,6 +619,39 @@ O **Amazon EventBridge** (antigo CloudWatch Events) é coberto em detalhes em [S
 
 [↑ Índice](#índice)
 
+### Remediação com limites de segurança
+
+**Contexto:** a remediação automática é poderosa, mas uma automação **sem freio** pode causar um incidente maior que o original:
+
+- uma regra mal escrita "corrige" **centenas de recursos** que estavam certos;
+- duas automações brigam entre si, uma desfazendo a outra, em **loop**;
+- um script de reinício derruba **todas as instâncias** ao mesmo tempo;
+- a correção falha e é repetida sem parar, gerando custo e chamadas à API.
+
+Por isso, a prova fala em **remediação controlada** (*controlled remediation*): automatizar, mas com **limites de segurança**.
+
+| Limite de segurança | Como aplicar na AWS |
+|---|---|
+| **Velocidade (rate limit)** | **SSM Automation** e **Run Command** com **`MaxConcurrency`** (quantos alvos ao mesmo tempo, ex: 10%) · **reserved concurrency** na Lambda de remediação · EventBridge com fila **SQS** no meio |
+| **Parada por erros (circuit breaker)** | **`MaxErrors`** no SSM (ex: para tudo após 5% de falhas) · contador no **DynamoDB** ou alarme sobre a métrica de remediações que **desativa a regra** do EventBridge · **deployment circuit breaker** do ECS |
+| **Retries com backoff** | Retry com **backoff exponencial e jitter** (Step Functions, SDKs) e **número máximo** de tentativas · **automatic retries** limitadas na remediação do **AWS Config** |
+| **Escopo (blast radius)** | Aplicar por **tags**, **OU** ou conta, começando por um grupo pequeno (canary) · **bulkhead**: automações separadas por ambiente |
+| **Janelas e bloqueios** | **SSM Change Calendar** bloqueia automações em períodos de congelamento · **maintenance windows** |
+| **Aprovação humana** | Passo **`aws:approve`** no SSM Automation · **`.waitForTaskToken`** no Step Functions para ações de alto impacto |
+| **Rollback** | **Instance refresh** do ASG com **checkpoints** e rollback automático por alarme · **CodeDeploy** com rollback por alarme · **stop conditions** do FIS |
+| **Idempotência** | A ação pode rodar duas vezes sem efeito colateral (ex: "garantir que a porta 22 esteja fechada", e não "alternar a regra") |
+
+![Diagrama remediação controlada - EventBridge, fila, SSM Automation e circuit breaker](./img/eventbridge-monitoring/eventbridge-monitoring-02.png)
+
+**Dicas para a prova:**
+
+- "Automação de remediação **não pode afetar todos os recursos de uma vez**" → **`MaxConcurrency`** e **`MaxErrors`** no SSM Automation.
+- "Remediações devem **parar** se começarem a falhar" → **circuit breaker** (`MaxErrors`, alarme que desativa a regra).
+- "Ações críticas exigem **aprovação**" → **`aws:approve`** no SSM ou callback no Step Functions.
+- "Não executar automações durante o **congelamento de mudanças**" → **SSM Change Calendar**.
+
+[↑ Índice](#índice)
+
 ## AWS Health
 
 ### O que é o AWS Health
@@ -726,6 +761,112 @@ A **CloudWatch cross-account observability** permite que uma **monitoring accoun
 
 [↑ Índice](#índice)
 
+## Monitoramento de cargas de IA e ML
+
+### Contexto: o que muda ao monitorar IA
+
+Uma aplicação de IA tem as métricas de qualquer aplicação (latência, erros, throughput), mas também riscos próprios:
+
+- **Custo variável:** cada chamada a um modelo de IA generativa é cobrada por **tokens** (pedaços de texto de entrada e de saída). Um prompt maior ou um agente em loop multiplica o custo.
+- **Latência diferente:** modelos geram texto aos poucos. O que o usuário sente é o **tempo até o primeiro token** e a velocidade de geração, não só a latência total.
+- **Qualidade que degrada em silêncio:** o modelo responde com HTTP 200, mas a resposta pode estar **errada** ou fora da política. Em ML tradicional, o mundo muda e os dados de produção ficam diferentes dos dados de treino (**drift**), e as previsões pioram sem nenhum erro técnico.
+- **Agentes:** um agente faz **vários passos** (raciocina, chama ferramentas, consulta bases). Para depurar, é preciso ver **cada passo**, como em um trace distribuído.
+
+[↑ Índice](#índice)
+
+### IA generativa: Bedrock e AgentCore
+
+- **Métricas do Bedrock no CloudWatch** (namespace `AWS/Bedrock`, por modelo):
+  - invocações e **latência** de invocação;
+  - **tokens de entrada e de saída**;
+  - **throttling** e erros de cliente e de servidor.
+  - Base para alarmes de custo (tokens por hora) e de capacidade (throttling).
+- **Model invocation logging:**
+  - registra o **conteúdo** de cada chamada (prompt, resposta, metadados) no **CloudWatch Logs** e/ou no **S3**;
+  - vem **desabilitado** por padrão; o destino fica na **mesma conta e Region**;
+  - base para auditoria (ver [security.md](security.md#auditoria-de-cargas-de-ia)) e para análise de qualidade.
+- **CloudWatch generative AI observability:**
+  - painéis prontos de **invocações de modelos** (contagem, tokens, erros, latência) e de **agentes**;
+  - visão de ponta a ponta: sessões, traces e passos.
+- **AgentCore Observability:**
+  - métricas, logs e **traces** dos agentes (runtime, memória, gateway, ferramentas), no formato **OpenTelemetry**;
+  - para ver os traces, é preciso ativar o **Transaction Search** do CloudWatch.
+- **Tokens por aplicação ou time:** usar **application inference profiles** (com tags) para separar o consumo e o custo de cada aplicação. Ver [cost-optimization.md](cost-optimization.md#chargeback-e-showback).
+- **Qualidade:** avaliar respostas com o **Bedrock Evaluations** e acompanhar as intervenções do **Guardrails** (métricas de bloqueio). Ver [ai-ml.md](ai-ml.md#observabilidade-e-avaliação-de-ia).
+
+[↑ Índice](#índice)
+
+### ML tradicional: SageMaker AI
+
+- **Métricas de endpoint** (`AWS/SageMaker`):
+  - invocações e invocações por instância (base do **auto scaling** do endpoint);
+  - **`ModelLatency`** (tempo do modelo) e **`OverheadLatency`** (tempo da infraestrutura do SageMaker);
+  - erros 4xx e 5xx, uso de CPU, GPU e memória.
+- **SageMaker Model Monitor:** compara os dados de produção com uma **baseline** (os dados de treino) em agendas periódicas e detecta:
+  - **qualidade dos dados:** mudanças estatísticas nas entradas (*data drift*);
+  - **qualidade do modelo:** acurácia caindo, comparando previsões com os resultados reais (*ground truth*);
+  - **drift de viés** e **drift de atribuição de features** (com o SageMaker Clarify).
+- As violações viram **métricas no CloudWatch** → alarme → EventBridge → **pipeline de retreino** ou alerta ao time.
+
+![Diagrama monitoramento de IA/ML - Bedrock, AgentCore e SageMaker Model Monitor](./img/monitoring/monitoring-02.png)
+
+[↑ Índice](#índice)
+
+### Dicas para a prova
+
+- "Acompanhar **consumo de tokens**, latência e throttling dos modelos do Bedrock" → métricas **`AWS/Bedrock`** no CloudWatch + painéis de **generative AI observability**.
+- "Guardar **prompts e respostas** para auditoria ou análise" → **model invocation logging** (S3 e/ou CloudWatch Logs).
+- "Depurar **cada passo** de um agente de IA" → **AgentCore Observability** (traces OpenTelemetry + Transaction Search).
+- "As previsões do modelo **pioraram** sem erros técnicos" → **drift**: **SageMaker Model Monitor** com baseline e alarmes.
+- "Retreinar automaticamente quando houver drift" → violação do Model Monitor → CloudWatch alarm → EventBridge → pipeline de retreino.
+
+[↑ Índice](#índice)
+
+## Observabilidade com custo controlado
+
+### Contexto: a observabilidade também tem conta
+
+Em ambientes grandes, a conta de observabilidade pode crescer mais rápido que a da própria aplicação. Os principais geradores de custo no CloudWatch são:
+
+- **ingestão de logs** (por GB enviado);
+- **armazenamento de logs** sem retenção definida;
+- **métricas custom**, cobradas por métrica: cada **combinação de dimensões** é uma métrica nova;
+- **consultas** do Logs Insights (por GB analisado);
+- traces, canaries, dashboards e alarmes em grande quantidade.
+
+O objetivo não é coletar menos, e sim coletar **o que tem valor**, guardar pelo **tempo certo** e no **lugar certo**.
+
+[↑ Índice](#índice)
+
+### Técnicas
+
+| Alavanca | Como reduzir o custo |
+|---|---|
+| **Filtrar na origem** | Nível de log adequado em produção (INFO/WARN, não DEBUG). Filtrar no **CloudWatch Agent** ou no **Fluent Bit/FireLens** antes de enviar. Não registrar payloads inteiros |
+| **Classe de log** | **Infrequent Access** para logs consultados raramente (ingestão mais barata, sem metric filters e subscriptions) |
+| **Retenção** | Definir retenção em **todo** log group (o padrão é nunca expirar). Aplicar por **política**: Config rule ou automação que corrige log groups sem retenção |
+| **Arquivamento em camadas** | Logs recentes no CloudWatch (dias ou semanas). Histórico longo no **S3**, via Firehose ou export, com **lifecycle** para **Glacier**. Consulta pontual com **Athena** |
+| **Agregação de métricas** | Agregar antes de publicar. Evitar dimensões de **alta cardinalidade** (ID de usuário, ID de requisição) em métricas: isso vai para os **logs**. Usar **EMF**, que gera métricas a partir de logs estruturados sem chamadas `PutMetricData` |
+| **Resolução e frequência** | **Detailed monitoring** (1 min) e **high-resolution** (1 s) só onde o alarme precisa reagir rápido |
+| **Traces** | **Sampling** (X-Ray/OpenTelemetry): rastrear uma fração das requisições, mais 100% dos erros quando possível |
+| **Metric streams** | Usar **filtros** de namespace e métrica, em vez de enviar tudo para a ferramenta externa |
+| **Consultas** | Restringir o **intervalo de tempo** e os **log groups** no Logs Insights. Usar **field indexes** e consultas salvas |
+| **Visibilidade** | Analisar o próprio custo do CloudWatch no **Cost Explorer** por **operação** e por log group, e criar alarmes de **Budgets** |
+
+![Diagrama observabilidade com custo controlado - filtro na origem, retenção e arquivamento em camadas](./img/monitoring/monitoring-03.png)
+
+[↑ Índice](#índice)
+
+### Dicas para a prova
+
+- "Reduzir o custo de logs mantendo **7 anos** de histórico para compliance" → retenção curta no CloudWatch + **arquivamento no S3** (Firehose) com lifecycle para **Glacier Deep Archive**, consulta com **Athena**.
+- "Logs raramente consultados, com **menor custo de ingestão**" → **Infrequent Access** (sem metric filters e subscriptions).
+- "Custo de **métricas custom** explodiu" → dimensões de **alta cardinalidade**: reduzir dimensões, agregar, mover o detalhe para os logs (**EMF**).
+- "Log groups sem retenção em **todas as contas**" → definir retenção por **política** (Config rule + remediação).
+- "Traces caros em alto volume" → **sampling**.
+
+[↑ Índice](#índice)
+
 ## Revisão: qual serviço usar
 
 Resumo das comparações que mais aparecem nas questões. Os detalhes estão nas seções de cada serviço.
@@ -745,6 +886,9 @@ Resumo das comparações que mais aparecem nas questões. Os detalhes estão nas
 | Reagir a mudanças de estado e chamadas de API | [EventBridge](#eventbridge-para-monitoramento) |
 | Incidentes e manutenções da AWS que me afetam | [AWS Health](#aws-health) |
 | Observabilidade em várias contas | [Monitoramento multi-conta](#monitoramento-multi-conta) |
+| Remediação automática sem causar um incidente maior | [Remediação com limites de segurança](#remediação-com-limites-de-segurança) |
+| Tokens, latência, agentes e drift de modelos | [Monitoramento de IA e ML](#monitoramento-de-cargas-de-ia-e-ml) |
+| Reduzir o custo de logs, métricas e traces | [Observabilidade com custo controlado](#observabilidade-com-custo-controlado) |
 
 [↑ Índice](#índice)
 

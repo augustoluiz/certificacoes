@@ -1,6 +1,6 @@
 ---
 titulo: VPC
-certificacao: AWS Certified Solutions Architect - Professional (SAP-C02)
+certificacao: AWS Certified Solutions Architect - Professional (SAP-C03)
 servicos:
   - Amazon VPC
   - AWS Transit Gateway
@@ -17,14 +17,14 @@ servicos:
 criado-em: 2026-11-25
 atualizado-em: 2026-11-28
 revisoes: []           # ex.: [2026-08-30, 2026-09-13]
-tags: [sap-c02, vpc, networking, hybrid-networking, vpc-peering, transit-gateway, vpc-endpoints, privatelink, vpc-lattice, vpn, direct-connect, cloud-wan, ipam, flow-logs, network-inspection, troubleshooting, data-transfer-cost]
+tags: [sap-c03, vpc, networking, hybrid-networking, vpc-peering, transit-gateway, vpc-endpoints, privatelink, vpc-lattice, vpn, direct-connect, cloud-wan, ipam, flow-logs, network-inspection, troubleshooting, data-transfer-cost]
 ---
 
 # VPC
 
 > **Escopo:** fundamentos da VPC (CIDR, subnets, IGW, NAT, IPv6, security groups e NACLs), conectividade entre VPCs (VPC peering, Transit Gateway, Cloud WAN), acesso privado a serviços (VPC endpoints, PrivateLink, VPC Lattice), conectividade híbrida (Site-to-Site VPN, Client VPN, Direct Connect), observabilidade e troubleshooting (VPC Flow Logs, Reachability Analyzer, Network Access Analyzer, Traffic Mirroring), inspeção e egress centralizados e custos de transferência de dados.
 >
-> **Por que cai na prova:** rede é a base de quase todos os cenários da SAP-C02. A prova cobra a escolha da **conectividade** certa entre dezenas de VPCs e contas (peering, Transit Gateway, Cloud WAN, PrivateLink, VPC Lattice), o desenho de redes **híbridas resilientes** (Direct Connect com VPN de backup, BGP), a **inspeção centralizada** de tráfego, o **troubleshooting** (rotas, security groups, NACLs, flow logs) e a **otimização de custos** de transferência de dados (NAT Gateway, endpoints, tráfego entre AZs e Regions).
+> **Por que cai na prova:** rede é a base de quase todos os cenários da SAP-C03. A prova cobra a escolha da **conectividade** certa entre dezenas de VPCs e contas (peering, Transit Gateway, Cloud WAN, PrivateLink, VPC Lattice), o desenho de redes **híbridas resilientes** (Direct Connect com VPN de backup, BGP), a **inspeção centralizada** de tráfego, o **troubleshooting** (rotas, security groups, NACLs, flow logs) e a **otimização de custos** de transferência de dados (NAT Gateway, endpoints, tráfego entre AZs e Regions).
 
 ## Índice
 

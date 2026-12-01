@@ -1,6 +1,6 @@
 ---
 titulo: Security
-certificacao: AWS Certified Solutions Architect - Professional (SAP-C02)
+certificacao: AWS Certified Solutions Architect - Professional (SAP-C03)
 servicos:
   - CloudTrail
   - KMS
@@ -23,21 +23,22 @@ servicos:
   - Detective
   - Security Lake
   - Audit Manager
+  - AWS Artifact
 criado-em: 2026-10-22
-atualizado-em: 2026-11-02
+atualizado-em: 2026-12-01
 revisoes: []           # ex.: [2026-08-30, 2026-09-13]
-tags: [sap-c02, security]
+tags: [sap-c03, security]
 ---
 
 # Security
 
 > **Escopo:** serviços de auditoria, criptografia, proteção de dados, proteção de rede e borda, detecção de ameaças, postura de segurança e investigação de incidentes na AWS.
 >
-> **Por que cai na prova:** a SAP-C02 cobra a escolha do serviço certo para cada requisito de segurança, a centralização em ambientes **multi-account** (admin delegado, Organizations, agregação entre regiões) e a **resposta automatizada** a findings com o menor esforço operacional.
+> **Por que cai na prova:** a SAP-C03 cobra a escolha do serviço certo para cada requisito de segurança, a centralização em ambientes **multi-account** (admin delegado, Organizations, agregação entre regiões) e a **resposta automatizada** a findings com o menor esforço operacional.
 
 ## Índice
 
-- **Auditoria e compliance:** [AWS CloudTrail](#aws-cloudtrail) · [AWS Config](#aws-config) · [AWS Audit Manager](#aws-audit-manager)
+- **Auditoria e compliance:** [AWS CloudTrail](#aws-cloudtrail) · [AWS Config](#aws-config) · [AWS Audit Manager](#aws-audit-manager) · [Compliance, residência de dados e avaliação de risco](#compliance-residência-de-dados-e-avaliação-de-risco)
 - **Criptografia, certificados e segredos:** [AWS KMS](#aws-key-management-service-kms) · [AWS CloudHSM](#aws-cloudhsm) · [AWS Certificate Manager (ACM)](#aws-certificate-manager-acm) · [SSM Parameter Store](#aws-systems-manager-ssm-parameter-store) · [AWS Secrets Manager](#aws-secrets-manager)
 - **Proteção de dados no S3:** [Amazon S3 Security](#amazon-s3-security) · [Amazon S3 Access Points](#amazon-s3-access-points) · [Amazon Macie](#amazon-macie)
 - **Proteção de rede, borda e DDoS:** [DDoS Attacks](#ddos-attacks) · [AWS Shield](#aws-shield) · [AWS WAF](#aws-web-application-firewall-waf) · [AWS Firewall Manager](#aws-firewall-manager) · [AWS Network Firewall](#aws-network-firewall) · [Route 53 Resolver DNS Firewall](#route-53-resolver-dns-firewall)
@@ -261,6 +262,36 @@ Para requisitos de compliance que exigem **controle total do hardware** onde as 
 - **AWS CloudHSM key store:** as chaves do KMS ficam em um **cluster CloudHSM** que você controla, mas continuam sendo usadas pela API do KMS e pelas integrações com os serviços AWS.
 - **External key store (XKS):** as chaves ficam em um **HSM fora da AWS** (ex: on-premises). O KMS chama o seu HSM externo a cada operação. Usado em requisitos regulatórios do tipo "*hold your own key*".
 
+### Criptografia pós-quântica
+
+**Contexto:** a criptografia assimétrica usada hoje (RSA e curvas elípticas, presentes no TLS e nas assinaturas digitais) depende de problemas matemáticos que um **computador quântico** de grande porte conseguiria resolver. Esse computador ainda não existe, mas há dois riscos atuais:
+
+- **"Harvest now, decrypt later":** um atacante **grava hoje** o tráfego criptografado e espera para decifrá-lo no futuro. Dados que precisam ficar secretos por muitos anos (saúde, governo, segredos industriais) já estão expostos a esse risco.
+- **Assinaturas de longa duração:** firmware, documentos e artefatos assinados hoje precisam continuar verificáveis e confiáveis por anos.
+
+A resposta é a **criptografia pós-quântica** (*PQC, post-quantum cryptography*): algoritmos padronizados pelo NIST em 2024 e resistentes a computadores quânticos. Os dois que aparecem na AWS são:
+
+| Algoritmo | Para que serve | Substitui |
+|---|---|---|
+| **ML-KEM** (*Module-Lattice-Based Key-Encapsulation Mechanism*, FIPS 203) | **Troca de chaves**: combinar uma chave secreta entre duas partes (ex: no handshake TLS) | ECDH / troca de chaves RSA |
+| **ML-DSA** (*Module-Lattice Digital Signature Algorithm*, FIPS 204) | **Assinatura digital**: provar autoria e integridade | Assinaturas RSA / ECDSA |
+
+> **Obs:** a criptografia **simétrica** (AES-256, usada pelo KMS para criptografar dados em repouso) já é considerada resistente a computadores quânticos. O problema está na parte **assimétrica**: troca de chaves e assinaturas.
+
+**Como isso aparece na AWS:**
+
+- **Chaves ML-DSA no KMS:** chaves assimétricas de assinatura (`ML_DSA_44`, `ML_DSA_65`, `ML_DSA_87`), usadas com as mesmas APIs `CreateKey`, `Sign` e `Verify`. O material da chave fica nos HSMs do KMS (FIPS 140-3 nível 3). Uso típico: **assinar firmware, código ou documentos** que precisam continuar confiáveis por muitos anos.
+- **Chaves ML-KEM no KMS:** chaves para **estabelecimento de chaves** (`ML_KEM_512`, `ML_KEM_768`, `ML_KEM_1024`), para aplicações que precisam combinar segredos de forma resistente a computadores quânticos.
+- **TLS híbrido pós-quântico:** os endpoints do **KMS**, do **ACM** e do **Secrets Manager** aceitam TLS com troca de chaves **híbrida** (ECDH clássico + ML-KEM). "Híbrido" significa que a conexão só é quebrada se os **dois** algoritmos forem quebrados. Isso protege o tráfego contra "harvest now, decrypt later". O **cliente** precisa ativar o recurso: SDK atualizado ou configuração do cliente TLS. O registro no CloudTrail mostra se a chamada usou TLS pós-quântico.
+
+**Estratégia de adoção (o que a prova cobra):**
+
+1. **Inventariar** onde há criptografia assimétrica: TLS, VPN, assinaturas, certificados e chaves.
+2. **Priorizar** os dados com vida longa e o tráfego exposto à Internet.
+3. Proteger **primeiro o tráfego em trânsito** com TLS híbrido, porque é o risco imediato do "harvest now, decrypt later".
+4. Adotar **ML-DSA** para novas assinaturas de longa duração.
+5. Manter a **agilidade criptográfica**: usar serviços gerenciados e bibliotecas atualizadas para trocar algoritmos sem reescrever a aplicação.
+
 ### KMS vs. CloudHSM
 
 | | AWS KMS | AWS CloudHSM |
@@ -286,6 +317,9 @@ Para requisitos de compliance que exigem **controle total do hardware** onde as 
 - "Descriptografar os mesmos dados em **várias regiões** sem recriptografar" → **Multi-Region Keys**.
 - "`ThrottlingException` no KMS com muitas requisições ao S3" → **S3 Bucket Keys** (ou data key caching / aumento de quota).
 - "Evitar perder dados ao excluir uma chave" → **desabilitar** em vez de excluir, ou usar o **período de espera** + alarme de uso.
+- "Proteger o tráfego contra **'harvest now, decrypt later'**" → **TLS híbrido pós-quântico (ML-KEM)** nos clientes que chamam KMS, ACM e Secrets Manager.
+- "Assinaturas digitais que precisam resistir a **computadores quânticos**" → chave **ML-DSA** no KMS.
+- "Criptografia em repouso precisa ser pós-quântica?" → **AES-256 (simétrica)** já é considerada resistente. A migração prioriza a criptografia **assimétrica**.
 
 [↑ Índice](#índice)
 
@@ -2394,6 +2428,121 @@ O AWS Audit Manager **automatiza a coleta de evidências** para **auditorias** e
 
 [↑ Índice](#índice)
 
+## Compliance, residência de dados e avaliação de risco
+
+### Contexto: segurança também é regulação
+
+Empresas reguladas (bancos, saúde, governo, seguradoras) não precisam apenas estar seguras: precisam **provar** que estão e cumprir regras sobre **onde** os dados ficam. Três conceitos aparecem nas questões:
+
+- **Compliance:** cumprir normas e frameworks (PCI DSS, HIPAA, SOC 2, ISO 27001, LGPD, GDPR) e **apresentar evidências** a auditores.
+- **Residência de dados** (*data residency*): os dados precisam ficar armazenados e processados em um **país ou Region específica** (ex: "dados de clientes brasileiros não podem sair do Brasil").
+- **Soberania de dados** (*data sovereignty*): além da localização, os dados ficam sujeitos às **leis do país** e sob **controle** da empresa (quem pode acessar, quem guarda as chaves).
+
+Lembre do **modelo de responsabilidade compartilhada**: a AWS é responsável pela segurança **da** nuvem (data centers, hardware, hypervisor) e comprova isso com relatórios próprios. O cliente é responsável pela segurança **na** nuvem (configurações, dados, acessos) e precisa gerar a própria evidência.
+
+[↑ Índice](#índice)
+
+### AWS Artifact
+
+O **AWS Artifact** é o portal **self-service** de documentos de compliance **da própria AWS**:
+
+- **Artifact Reports:** relatórios de auditoria de terceiros sobre a infraestrutura AWS (SOC 1/2/3, ISO 27001, PCI DSS AOC, C5, entre outros). O auditor do cliente usa esses relatórios para cobrir a parte da AWS na responsabilidade compartilhada.
+- **Artifact Agreements:** aceite e gestão de acordos com a AWS, como o **BAA** (*Business Associate Addendum*), exigido pela HIPAA para processar dados de saúde. Pode ser aceito para **uma conta** ou para **toda a organização** (pela conta de gerenciamento).
+- **Notificações:** avisos quando novos relatórios ou acordos ficam disponíveis.
+
+**Como fecha o quadro de evidências:**
+
+| Evidência sobre... | Serviço |
+|---|---|
+| A **infraestrutura da AWS** (parte da AWS) | **AWS Artifact** |
+| A **configuração dos seus recursos** (parte do cliente) | [AWS Config](#aws-config) e [Security Hub CSPM](#aws-security-hub) |
+| **Quem fez o quê** | [CloudTrail](#aws-cloudtrail) |
+| Tudo isso **organizado por framework** para o auditor | [Audit Manager](#aws-audit-manager) |
+
+[↑ Índice](#índice)
+
+### Controles de residência e soberania de dados
+
+Não existe um serviço único de "residência de dados". O controle é uma **combinação de camadas**:
+
+- **Bloquear Regions não permitidas:**
+  - **SCP** com a condition `aws:RequestedRegion`, negando ações fora das Regions aprovadas e liberando como exceção os serviços globais (IAM, Organizations, CloudFront, Route 53);
+  - ou o controle **Region deny** do **Control Tower**, que faz o mesmo de forma gerenciada.
+  - Detalhes em [identity-and-federation.md](identity-and-federation.md#aws-organizations).
+- **Impedir que os dados saiam da Region:**
+  - restringir a **replicação** (S3 CRR, Aurora Global Database, DynamoDB global tables) e a **cópia** de snapshots e backups para outras Regions, com SCPs que negam essas APIs para Regions de destino não aprovadas;
+  - controles de **data residency** do Control Tower.
+- **Chaves sob controle do cliente:**
+  - **KMS com customer managed keys** na Region;
+  - **CloudHSM** ou **External Key Store (XKS)** quando a lei exige que a chave fique fora do controle do provedor.
+  - Sem a chave, o dado é ilegível em qualquer lugar.
+- **Processamento local:**
+  - quando não existe Region no país, ou o dado precisa ficar **no data center** do cliente, usar **Outposts** ou **Local Zones** (ver [compute-and-load-balancing.md](compute-and-load-balancing.md#aws-outposts)).
+- **Logs e IA também são dados:**
+  - **CloudTrail**, **CloudWatch Logs** e o **Security Lake** precisam respeitar as Regions permitidas (o Security Lake usa **rollup regions**);
+  - na IA generativa, a **inferência cross-Region** pode processar o prompt em outra Region, então é preciso escolher perfis de inferência **restritos à geografia** permitida (ver [ai-ml.md](ai-ml.md#amazon-bedrock)).
+- **Provar que o controle funciona:**
+  - **Config rules** e **Security Hub CSPM** detectam recursos fora das Regions permitidas;
+  - o **CloudTrail** registra tentativas negadas.
+
+[↑ Índice](#índice)
+
+### Auditoria de cargas de IA
+
+As aplicações de IA generativa criam um novo tipo de dado a ser auditado: **prompts e respostas**. Em setores regulados, é preciso saber **quem perguntou o quê** e **o que a IA respondeu**.
+
+| Camada | O que registra | Serviço |
+|---|---|---|
+| **Chamadas de API** | Quem chamou o Bedrock, quando, de onde e qual modelo | **CloudTrail** |
+| **Conteúdo** | Texto do prompt, resposta, tokens e metadados de cada invocação | **Model invocation logging** do Bedrock, enviado para **S3** e/ou **CloudWatch Logs** |
+| **Políticas de conteúdo** | Prompts e respostas bloqueados por política | **Bedrock Guardrails** (ver [ai-ml.md](ai-ml.md#ia-responsável-e-segurança)) |
+| **Agentes** | Passos, ferramentas chamadas e traces | **AgentCore Observability** (CloudWatch) |
+
+- O **model invocation logging** vem **desabilitado** por padrão e é configurado **por conta e Region**. O destino precisa estar na **mesma conta e Region**.
+- Para centralizar, os logs são agregados como qualquer outro log (subscription, centralização do CloudWatch Logs ou replicação do S3 para a conta de log archive). Ver [monitoring.md](monitoring.md#monitoramento-multi-conta).
+- Prompts podem conter **PII**. Combine **KMS** nos destinos, **data protection policies** do CloudWatch Logs (mascaramento) e **retenção** definida.
+
+[↑ Índice](#índice)
+
+### Avaliação de risco e threat modeling
+
+**Threat modeling** (modelagem de ameaças) é analisar uma arquitetura **antes** de construí-la (ou antes de mudá-la) para responder a quatro perguntas:
+
+1. **O que estamos construindo?** (diagrama, fluxos de dados, fronteiras de confiança)
+2. **O que pode dar errado?** (ameaças)
+3. **O que vamos fazer a respeito?** (mitigações)
+4. **Fizemos um bom trabalho?** (validação)
+
+Um modelo comum para listar ameaças é o **STRIDE**:
+
+| Ameaça | Significado | Mitigação típica na AWS |
+|---|---|---|
+| **S**poofing | Fingir ser outra identidade | IAM, MFA, Cognito, mTLS |
+| **T**ampering | Alterar dados ou código | Assinatura, S3 Object Lock, integridade de logs do CloudTrail |
+| **R**epudiation | Negar que fez uma ação | CloudTrail, logs imutáveis |
+| **I**nformation disclosure | Vazamento de dados | KMS, TLS, SCPs, VPC endpoints, Macie |
+| **D**enial of service | Indisponibilidade | Shield, WAF, Auto Scaling, CloudFront |
+| **E**levation of privilege | Ganhar mais permissões | Least privilege, permission boundaries, SCPs, Access Analyzer |
+
+**Ferramentas e processos na AWS:**
+
+- **AWS Well-Architected Tool**, com o pilar de **Security** e as **lenses** (ex: Generative AI Lens), para revisar a arquitetura e registrar os riscos encontrados;
+- **Threat Composer**, ferramenta open source da AWS para documentar modelos de ameaça;
+- serviços **detectivos** (GuardDuty, Inspector, Security Hub) para validar continuamente as premissas do modelo;
+- **AWS Fault Injection Service** para testar se as mitigações de disponibilidade funcionam (ver [disaster-recovery.md](disaster-recovery.md#aws-fault-injection-service)).
+
+[↑ Índice](#índice)
+
+### Dicas para a prova
+
+- "Fornecer ao auditor os **relatórios SOC/ISO/PCI da AWS**" ou "aceitar o **BAA** da HIPAA para a organização" → **AWS Artifact**.
+- "Os dados **não podem sair** de uma Region/país" → **SCP com `aws:RequestedRegion`** (ou **Region deny** do Control Tower) + bloqueio de **replicação e cópia** para outras Regions + **KMS** na Region.
+- "A lei exige que a **chave fique fora da AWS**" → **External Key Store (XKS)**.
+- "Precisa auditar **prompts e respostas** do Bedrock" → **model invocation logging** (CloudTrail registra só a chamada de API, não o conteúdo).
+- "Identificar **riscos de segurança** de uma nova arquitetura antes do go-live" → **threat modeling** (STRIDE) + revisão com o **Well-Architected Tool**.
+
+[↑ Índice](#índice)
+
 ## Revisão: qual serviço usar
 
 Resumo das comparações que mais aparecem nas questões. Os detalhes estão nas seções de cada serviço.
@@ -2436,6 +2585,16 @@ Resumo das comparações que mais aparecem nas questões. Os detalhes estão nas
 | Certificados **TLS** para CloudFront, ALB, API Gateway | [ACM](#aws-certificate-manager-acm) (`us-east-1` para CloudFront) |
 | Guardar configurações e segredos simples, **sem rotação** nativa, com menor custo | [Parameter Store](#aws-systems-manager-ssm-parameter-store) |
 | Segredos com **rotação automática** (ex: senhas de RDS) e replicação entre regiões | [Secrets Manager](#aws-secrets-manager) |
+| Proteção contra **computadores quânticos** (TLS híbrido, assinaturas ML-DSA) | [Criptografia pós-quântica](#criptografia-pós-quântica) |
+
+### Compliance e residência de dados
+
+| Pergunta do cenário | Serviço / recurso |
+|---|---|
+| Relatórios de compliance **da AWS**, aceite do **BAA** | [AWS Artifact](#aws-artifact) |
+| Dados não podem sair da Region/país | [Controles de residência](#controles-de-residência-e-soberania-de-dados) (SCP, Control Tower, KMS) |
+| Auditar **prompts e respostas** de IA | [Auditoria de cargas de IA](#auditoria-de-cargas-de-ia) |
+| Avaliar riscos de uma arquitetura nova | [Threat modeling](#avaliação-de-risco-e-threat-modeling) |
 
 ### Proteção de dados no S3
 

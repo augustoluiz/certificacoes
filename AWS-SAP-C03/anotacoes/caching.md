@@ -1,20 +1,20 @@
 ---
 titulo: Caching
-certificacao: AWS Certified Solutions Architect - Professional (SAP-C02)
+certificacao: AWS Certified Solutions Architect - Professional (SAP-C03)
 servicos:
   - Amazon CloudFront
   - Amazon ElastiCache
 criado-em: 2026-11-19
 atualizado-em: 2026-11-19
 revisoes: []           # ex.: [2026-08-30, 2026-09-13]
-tags: [sap-c02, caching, cdn, edge, in-memory, scalability]
+tags: [sap-c03, caching, cdn, edge, in-memory, scalability]
 ---
 
 # Caching
 
 > **Escopo:** cache na borda com o Amazon CloudFront (origens, cache key, segurança, edge functions) e cache em memória com o Amazon ElastiCache (Valkey, Redis OSS, Memcached), além de uma visão de onde cachear em cada camada de uma arquitetura e dos limites que exigem cache.
 >
-> **Por que cai na prova:** a SAP-C02 cobra arquiteturas que aguentam **picos e escala global** com **baixa latência** e **menor custo**: colocar o cache na **camada certa**, **proteger a origem** para que só o CloudFront a acesse, escolher entre **CloudFront Functions e Lambda@Edge**, reduzir a **carga do banco** com ElastiCache, DAX ou read replicas, e reconhecer quando um **limite de serviço** (API Gateway, Lambda, S3, KMS, DynamoDB) pede cache ou outra arquitetura.
+> **Por que cai na prova:** a SAP-C03 cobra arquiteturas que aguentam **picos e escala global** com **baixa latência** e **menor custo**: colocar o cache na **camada certa**, **proteger a origem** para que só o CloudFront a acesse, escolher entre **CloudFront Functions e Lambda@Edge**, reduzir a **carga do banco** com ElastiCache, DAX ou read replicas, e reconhecer quando um **limite de serviço** (API Gateway, Lambda, S3, KMS, DynamoDB) pede cache ou outra arquitetura.
 
 ## Índice
 

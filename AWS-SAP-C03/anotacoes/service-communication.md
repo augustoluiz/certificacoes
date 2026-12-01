@@ -1,6 +1,6 @@
 ---
 titulo: Service Communication
-certificacao: AWS Certified Solutions Architect - Professional (SAP-C02)
+certificacao: AWS Certified Solutions Architect - Professional (SAP-C03)
 servicos:
   - AWS Step Functions
   - Amazon SQS
@@ -8,16 +8,16 @@ servicos:
   - Amazon SNS
   - Amazon EventBridge
 criado-em: 2026-11-21
-atualizado-em: 2026-11-21
+atualizado-em: 2026-12-01
 revisoes: []           # ex.: [2026-08-30, 2026-09-13]
-tags: [sap-c02, service-communication, orchestration, workflow, serverless, messaging, queue, decoupling, message-broker, pub-sub, notifications, event-driven, integration-patterns]
+tags: [sap-c03, service-communication, orchestration, workflow, serverless, messaging, queue, decoupling, message-broker, pub-sub, notifications, event-driven, integration-patterns]
 ---
 
 # Service Communication
 
 > **Escopo:** como serviços e sistemas se comunicam na AWS: orquestração de workflows (Step Functions), filas (SQS), message brokers com protocolos abertos (Amazon MQ), pub/sub e notificações (SNS) e barramento de eventos (EventBridge), mais os padrões de integração (canais, orquestração vs. coreografia, confiabilidade, outbox/CDC, CQRS, strangler fig) que ligam esses serviços às decisões de arquitetura.
 >
-> **Por que cai na prova:** a SAP-C02 cobra **desacoplamento e resiliência**: trocar chamadas síncronas por **filas e eventos**, absorver **picos** (SQS como buffer), entregar **a mesma mensagem a vários consumidores** (SNS + SQS), garantir **ordem e não duplicação** (FIFO, idempotência), tratar **falhas** (retries, DLQ, Saga), **orquestrar processos longos** com aprovação humana (Step Functions), **reagir a eventos da conta** e centralizá-los entre contas (EventBridge + CloudTrail) e **migrar** aplicações com JMS/AMQP/MQTT **sem reescrever** (Amazon MQ).
+> **Por que cai na prova:** a SAP-C03 cobra **desacoplamento e resiliência**: trocar chamadas síncronas por **filas e eventos**, absorver **picos** (SQS como buffer), entregar **a mesma mensagem a vários consumidores** (SNS + SQS), garantir **ordem e não duplicação** (FIFO, idempotência), tratar **falhas** (retries, DLQ, Saga), **orquestrar processos longos** com aprovação humana (Step Functions), **reagir a eventos da conta** e centralizá-los entre contas (EventBridge + CloudTrail) e **migrar** aplicações com JMS/AMQP/MQTT **sem reescrever** (Amazon MQ).
 
 ## Índice
 
@@ -213,11 +213,62 @@ O estado **Map** tem dois modos:
 
 [↑ Índice](#índice)
 
+### Supervisão humana em workflows de IA
+
+Aplicações de IA generativa e **agentes** (IA que decide e executa ações, como emitir um reembolso ou alterar um cadastro) trazem um risco novo: o modelo pode **errar com confiança**. Para ações de impacto, a boa prática de **IA responsável** é manter um **humano no circuito** (*human-in-the-loop*): a IA prepara a decisão e uma pessoa aprova antes da execução.
+
+O Step Functions é a peça natural para isso, combinando o que já foi visto:
+
+1. Um estado chama o **Bedrock** (integração otimizada) para analisar o pedido e propor uma ação.
+2. Um estado **Choice** decide se precisa de revisão (ex: valor alto, baixa confiança do modelo, ação irreversível, cliente VIP).
+3. Se precisar, um estado com **`.waitForTaskToken`** envia o contexto e o token para o revisor (SNS, e-mail, fila de um sistema interno). A execução **pausa sem custo** por até 1 ano.
+4. O revisor aprova ou rejeita, e a resposta chama `SendTaskSuccess` ou `SendTaskFailure`.
+5. Só então a ação é executada. Todo o histórico (proposta da IA, quem aprovou e quando) fica registrado na execução Standard e no **CloudTrail**.
+
+![Diagrama Step Functions - aprovação humana para IA](./img/aws-step-functions/aws-step-functions-06.png)
+
+**Boas práticas:**
+
+- definir um **timeout** no estado de espera, com um caminho padrão seguro (ex: rejeitar ou escalar);
+- dar ao revisor o **contexto** necessário (entrada, proposta da IA, justificativa);
+- registrar as decisões para **auditoria** e para avaliar a qualidade do modelo ao longo do tempo;
+- aplicar **Bedrock Guardrails** antes da etapa humana, para filtrar conteúdo indevido (ver [ai-ml.md](ai-ml.md#ia-responsável-e-segurança)).
+
+[↑ Índice](#índice)
+
+### Lambda durable functions
+
+**Contexto:** uma Lambda comum roda por **no máximo 15 minutos** e não guarda estado entre invocações. Se um processo tem vários passos e precisa **esperar** (por um pagamento, uma aprovação, um retry daqui a uma hora), a solução tradicional era o Step Functions, com o fluxo descrito em JSON (ASL). Muitos times preferem escrever o fluxo **em código**, na linguagem da aplicação.
+
+As **Lambda durable functions** (lançadas em dezembro de 2025) trazem a **execução durável** (*durable execution*) para dentro da própria Lambda:
+
+- o fluxo é escrito **em código** (Python ou Node.js) com um **SDK de execução durável**, com operações como `step` (um passo cujo resultado é salvo) e `wait` (pausar);
+- cada passo concluído gera um **checkpoint**;
+- em uma espera, a Lambda **para de executar** e **não cobra computação**; ao retomar, o SDK **reexecuta o handler do início**, mas **pula os passos já concluídos** usando os resultados salvos (*replay*);
+- a execução completa pode durar **até 1 ano**, mesmo que cada invocação continue limitada a 15 minutos;
+- falhas e retries retomam do **último checkpoint**, sem repetir o que já foi feito.
+
+> **Obs:** como o handler é reexecutado no replay, o código fora dos `step`s precisa ser **determinístico**: nada de gerar IDs aleatórios, ler o relógio ou chamar APIs fora de um step, ou o replay vai produzir um resultado diferente.
+
+**Durable functions × Step Functions:**
+
+| | Lambda durable functions | Step Functions |
+|---|---|---|
+| Como o fluxo é definido | **Código** na linguagem da aplicação | **Máquina de estados** (ASL em JSON, editor visual) |
+| Duração máxima | Até 1 ano | Standard: até 1 ano · Express: 5 min |
+| Esperas sem custo | Sim (`wait`, callbacks) | Sim (Wait, `.waitForTaskToken`) |
+| Integrações | O que o código chamar (SDK) | **Integrações nativas** com 200+ serviços, sem código |
+| Visibilidade | Histórico de execução da função | **Gráfico visual** de cada execução, ideal para negócio e auditoria |
+| Melhor para | Lógica de aplicação multi-step escrita por desenvolvedores, **agentes de IA** em código | Orquestrar **vários serviços AWS**, fluxos visíveis para não-desenvolvedores, processamento em larga escala (Distributed Map) |
+
+[↑ Índice](#índice)
+
 ### Step Functions vs. alternativas
 
 | Necessidade | Serviço |
 |---|---|
 | Orquestrar passos com ordem, decisões, paralelismo, retries e visibilidade | **Step Functions** |
+| Fluxo multi-step **escrito em código** dentro da Lambda, com checkpoints e esperas longas | **Lambda durable functions** |
 | Desacoplar produtor e consumidor, absorver picos, processar em background | **SQS** (coreografia, sem fluxo central) |
 | Reagir a eventos e espalhar para vários consumidores | **SNS** / **EventBridge** (coreografia) |
 | Pipelines de dados com **Apache Airflow** (DAGs em Python), portabilidade e operadores prontos | **Amazon MWAA** |
@@ -243,6 +294,9 @@ O estado **Map** tem dois modos:
 - "Payload maior que **256 KB**" → guardar no **S3** e passar a referência.
 - "Retomar uma execução que falhou **sem repetir os passos concluídos**" → **Redrive**.
 - "Tarefas humanas via **Mechanical Turk**" → **SWF** (o Step Functions não integra nativamente).
+- "Agente de IA ou modelo propõe uma ação, mas uma **pessoa precisa aprovar** antes da execução" → Step Functions com Bedrock + **`.waitForTaskToken`**.
+- "Fluxo de vários passos **em código**, que espera horas ou dias, sem pagar pela espera e retomando do último passo" → **Lambda durable functions**.
+- "Orquestrar **vários serviços AWS** sem código, com visualização do fluxo" → continua sendo **Step Functions**.
 
 [↑ Índice](#índice)
 
@@ -957,7 +1011,7 @@ O critério para escolher entre eles é o **acoplamento**, que tem várias dimen
 - **De formato:** uma mudança no formato dos dados **quebra** o outro lado?
 - **De tecnologia:** os dois lados precisam usar a mesma **plataforma ou protocolo**?
 
-Arquiteturas modernas combinam os estilos: **chamadas síncronas** onde o usuário espera uma resposta imediata, e **mensageria** para todo o resto. Na SAP-C02, quase toda questão de "**desacoplar**", "**aumentar a resiliência**" ou "**absorver picos**" é, no fundo, uma questão de trocar acoplamento síncrono por assíncrono com o padrão certo.
+Arquiteturas modernas combinam os estilos: **chamadas síncronas** onde o usuário espera uma resposta imediata, e **mensageria** para todo o resto. Na SAP-C03, quase toda questão de "**desacoplar**", "**aumentar a resiliência**" ou "**absorver picos**" é, no fundo, uma questão de trocar acoplamento síncrono por assíncrono com o padrão certo.
 
 [↑ Índice](#índice)
 
@@ -1198,6 +1252,8 @@ Resumo das comparações que mais aparecem nas questões. Os detalhes estão nas
 | Disparar por evento, agenda ou API | [Como iniciar](#como-iniciar-uma-execução) |
 | Transação entre microsserviços, desfazer em falha | [Saga](#tratamento-de-erros-e-o-padrão-saga) |
 | Alertar quando uma execução falha | [EventBridge + SNS](#tratamento-de-erros-e-o-padrão-saga) |
+| Aprovação humana de ações propostas pela IA | [Supervisão humana](#supervisão-humana-em-workflows-de-ia) |
+| Workflow em código, com checkpoints, dentro da Lambda | [Lambda durable functions](#lambda-durable-functions) |
 | Milhões de objetos do S3 em paralelo | [Distributed Map](#distributed-map-processamento-em-larga-escala) |
 | Payload grande, conta cruzada, acesso privado | [Segurança e limites](#segurança-limites-e-operação) |
 | Step Functions, SQS, EventBridge, MWAA ou SWF? | [Alternativas](#step-functions-vs-alternativas) |

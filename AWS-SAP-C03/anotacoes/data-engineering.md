@@ -1,6 +1,6 @@
 ---
 titulo: Data Engineering
-certificacao: AWS Certified Solutions Architect - Professional (SAP-C02)
+certificacao: AWS Certified Solutions Architect - Professional (SAP-C03)
 servicos:
   - Amazon Kinesis Data Streams
   - Amazon Data Firehose
@@ -10,20 +10,23 @@ servicos:
   - Amazon EMR
   - AWS Glue
   - AWS Lake Formation
+  - Amazon S3 Tables (Apache Iceberg)
+  - Amazon AppFlow
+  - AWS Clean Rooms
   - Amazon Redshift
   - Amazon Athena
   - Amazon QuickSight
 criado-em: 2026-11-30
-atualizado-em: 2026-11-30
+atualizado-em: 2026-12-01
 revisoes: []           # ex.: [2026-08-30, 2026-09-13]
-tags: [sap-c02, data-engineering, analytics, big-data, streaming, kinesis, firehose, flink, kafka, msk, batch, emr, spark, glue, etl, data-lake, lake-formation, data-warehouse, redshift, athena, quicksight]
+tags: [sap-c03, data-engineering, analytics, big-data, streaming, kinesis, firehose, flink, kafka, msk, batch, emr, spark, glue, etl, data-lake, lake-formation, data-warehouse, redshift, athena, quicksight, lakehouse, iceberg, appflow, clean-rooms]
 ---
 
 # Data Engineering
 
 > **Escopo:** fundamentos de engenharia de dados (OLTP vs. OLAP, batch vs. streaming, ETL/ELT, data lake e data warehouse, formatos colunares e particionamento), ingestão e processamento de streams (Kinesis Data Streams, Data Firehose, Managed Service for Apache Flink, MSK), processamento em lote e big data (AWS Batch, EMR e as estratégias para rodar jobs), catálogo, ETL e governança (Glue, Lake Formation), análise e visualização (Redshift, Athena, QuickSight) e os pipelines de ponta a ponta que juntam esses serviços.
 >
-> **Por que cai na prova:** a SAP-C02 cobra a escolha do serviço certo para cada etapa de um pipeline de dados. Os cenários típicos são:
+> **Por que cai na prova:** a SAP-C03 cobra a escolha do serviço certo para cada etapa de um pipeline de dados. Os cenários típicos são:
 >
 > - **ingerir milhões de eventos** em tempo real (Kinesis ou MSK) e entregá-los no S3 **sem código** (Firehose);
 > - **montar um data lake** no S3 com catálogo (Glue) e **permissões por coluna e linha** entre contas (Lake Formation);
@@ -38,6 +41,7 @@ tags: [sap-c02, data-engineering, analytics, big-data, streaming, kinesis, fireh
 - **Streaming:** [Amazon Kinesis Data Streams](#amazon-kinesis-data-streams) · [Amazon Data Firehose](#amazon-data-firehose) · [Amazon Managed Service for Apache Flink](#amazon-managed-service-for-apache-flink) · [Amazon MSK](#amazon-msk)
 - **Processamento em lote:** [AWS Batch](#aws-batch) · [Amazon EMR](#amazon-emr)
 - **Catálogo, ETL e governança:** [AWS Glue](#aws-glue) · [AWS Lake Formation](#aws-lake-formation)
+- **Lakehouse, SaaS e colaboração:** [Lakehouse com Apache Iceberg](#lakehouse-com-apache-iceberg) · [Amazon AppFlow](#amazon-appflow) · [AWS Clean Rooms](#aws-clean-rooms)
 - **Análise e visualização:** [Amazon Redshift](#amazon-redshift) · [Amazon Athena](#amazon-athena) · [Amazon QuickSight](#amazon-quicksight)
 - **Arquitetura:** [Pipelines de dados de ponta a ponta](#pipelines-de-dados-de-ponta-a-ponta)
 - **Ver também:** [Amazon S3](storage.md#amazon-simple-storage-service-s3) · [AWS DataSync](storage.md#aws-datasync) · [AWS Data Exchange](storage.md#aws-data-exchange) · [Amazon DynamoDB](databases.md#amazon-dynamodb) · [Amazon OpenSearch Service](databases.md#amazon-opensearch-service) · [Amazon Timestream](databases.md#amazon-timestream) · [Amazon DocumentDB](databases.md#amazon-documentdb) · [AWS Step Functions](service-communication.md#aws-step-functions) · [Padrões de integração](service-communication.md#padrões-de-integração) · [High Performance Computing](compute-and-load-balancing.md#high-performance-computing-hpc) · [Amazon Security Lake](security.md#amazon-security-lake)
@@ -1250,6 +1254,136 @@ O **Amazon QuickSight** é o serviço de BI **serverless** da AWS, com recursos 
 
 [↑ Índice](#índice)
 
+## Lakehouse com Apache Iceberg
+
+### Contexto: o que falta em um data lake
+
+Um data lake "puro" é uma pasta gigante de arquivos Parquet no S3. Funciona muito bem para **ler**, mas tem limitações que aparecem rápido:
+
+- **Corrigir ou apagar** registros é difícil: para remover um cliente (ex: um pedido de exclusão pela LGPD/GDPR), é preciso **reescrever** os arquivos inteiros.
+- **Leituras e escritas simultâneas** podem ver dados pela metade: não há **transações**.
+- **Mudar o schema** (adicionar ou renomear uma coluna) ou a **forma de particionar** pode quebrar consultas e exige reprocessar tudo.
+- Não existe "**voltar no tempo**" para ver como a tabela estava ontem.
+
+O **lakehouse** resolve isso adicionando uma **camada de metadados transacional** sobre os mesmos arquivos abertos no S3. O formato mais usado na AWS é o **Apache Iceberg**.
+
+[↑ Índice](#índice)
+
+### O que é o Apache Iceberg
+
+O **Apache Iceberg** é um **formato de tabela aberto** (*open table format*). Os dados continuam em arquivos **Parquet** no S3, mas o Iceberg mantém **arquivos de metadados** que dizem exatamente quais arquivos formam a tabela em cada momento (**snapshots**). Com isso, ele oferece:
+
+- **Transações ACID:** `INSERT`, `UPDATE`, `DELETE` e `MERGE` seguros, mesmo com vários motores escrevendo e lendo.
+- **Time travel:** consultar a tabela **como estava** em um snapshot ou data anterior, e fazer rollback.
+- **Evolução de schema:** adicionar, renomear ou remover colunas sem reescrever os dados.
+- **Particionamento oculto e evolução de partição:** o Iceberg calcula as partições sozinho (ex: por dia a partir de um timestamp), e a forma de particionar pode **mudar** sem reprocessar o histórico.
+- **Formato aberto:** **Athena, Glue, EMR (Spark, Trino, Flink), Redshift, Firehose** e ferramentas fora da AWS leem e escrevem as mesmas tabelas. Não há aprisionamento a um motor.
+
+**Manutenção:** cada escrita cria arquivos novos e snapshots. Com o tempo, surgem **muitos arquivos pequenos** e snapshots antigos, que deixam as consultas lentas e caras. É preciso **compactar** arquivos e **expirar** snapshots periodicamente.
+
+[↑ Índice](#índice)
+
+### Iceberg na AWS
+
+| Opção | O que oferece |
+|---|---|
+| **Tabelas Iceberg em bucket S3 comum + Glue Data Catalog** | Você controla os arquivos. O Glue Data Catalog oferece **otimização automática** (compactação, expiração de snapshots, remoção de arquivos órfãos) |
+| **Amazon S3 Tables** | **Table buckets**: um tipo de bucket feito para tabelas Iceberg, com **manutenção automática** (compactação, gestão de snapshots, limpeza de arquivos não referenciados) e desempenho de consulta e de transações maior que em buckets comuns. Integra com o Glue Data Catalog e o Lake Formation |
+| **Firehose → Iceberg** | Entrega de streams **direto em tabelas Iceberg**, inclusive com roteamento para tabelas diferentes e operações de update/delete |
+| **Redshift** | Consulta tabelas Iceberg do lake (e pode escrever), combinando com os dados do warehouse |
+| **Lake Formation** | Permissões por coluna, linha e célula também sobre tabelas Iceberg |
+
+![Diagrama lakehouse com Apache Iceberg - S3 Tables, Glue Data Catalog e motores de consulta](./img/data-engineering/data-engineering-07.png)
+
+[↑ Índice](#índice)
+
+### Dicas para a prova
+
+- "Fazer `UPDATE`/`DELETE` de registros no data lake (ex: direito ao esquecimento)" → tabelas **Apache Iceberg** (Athena, Glue, EMR).
+- "Consultar a tabela **como estava** em uma data anterior" → **time travel** do Iceberg.
+- "Tabelas Iceberg com **menor esforço operacional** de manutenção" → **S3 Tables** (ou otimização automática do Glue Data Catalog).
+- "Vários motores (Athena, Spark, Redshift) sobre os **mesmos dados**, sem cópias" → lakehouse com **Iceberg** + Glue Data Catalog.
+- "Streams entregues direto em tabelas transacionais" → **Firehose → Iceberg**.
+
+[↑ Índice](#índice)
+
+## Amazon AppFlow
+
+### Contexto: dados presos em aplicações SaaS
+
+Boa parte dos dados de uma empresa vive em **aplicações SaaS** (*Software as a Service*): CRM no Salesforce, tickets no Zendesk ou no ServiceNow, marketing no Marketo, ERP no SAP, analytics no Google Analytics. Para analisar esses dados junto com os do data lake, alguém precisa **tirá-los** de lá. Escrever integrações com a API de cada SaaS (autenticação, paginação, limites de taxa, mudanças de versão) dá muito trabalho.
+
+[↑ Índice](#índice)
+
+### O que é o AppFlow
+
+O **Amazon AppFlow** é um serviço **gerenciado e sem código** de integração entre **aplicações SaaS** e serviços da AWS, nos **dois sentidos**:
+
+- **Origens e destinos:** dezenas de **conectores** prontos (Salesforce, SAP OData, ServiceNow, Zendesk, Slack, Marketo, Google Analytics...) e, na AWS, **S3**, **Redshift**, EventBridge, entre outros. Também é possível **gravar de volta** no SaaS (ex: atualizar o Salesforce com dados enriquecidos na AWS).
+- **Gatilhos dos flows:**
+  - **sob demanda**;
+  - **agendado**, com transferência **incremental** (só o que mudou desde a última execução);
+  - **por evento** (ex: um registro criado no Salesforce dispara o flow).
+- **Transformações simples:** mapeamento de campos, filtros, **mascaramento** de dados sensíveis, validações e concatenação.
+- **Saída no S3:** em **Parquet**, CSV ou JSON, com **particionamento**, pronta para o Glue Data Catalog e o Athena.
+- **Segurança:** criptografia com **KMS** e, para SaaS que suportam, tráfego **privado** via **PrivateLink**, sem passar pela internet.
+
+[↑ Índice](#índice)
+
+### Dicas para a prova
+
+- "Trazer dados do **Salesforce/SAP/ServiceNow/Zendesk** para o S3 ou o Redshift **sem escrever código**" → **AppFlow**.
+- "Sincronizar só os registros **novos ou alterados** do SaaS" → flow **agendado incremental**.
+- "Os dados do SaaS **não podem trafegar pela internet**" → AppFlow com **PrivateLink** (quando o SaaS suporta).
+- "Reagir em tempo real a um registro criado no SaaS" → flow **por evento** (ou integração SaaS → **EventBridge** partner event source).
+
+[↑ Índice](#índice)
+
+## AWS Clean Rooms
+
+### Contexto: analisar dados junto sem entregar os dados
+
+Muitas análises de valor exigem **juntar dados de empresas diferentes**:
+
+- um anunciante e um site de mídia querem saber quantos clientes têm **em comum**, para medir uma campanha;
+- um banco e uma varejista querem estudar o comportamento de compra de um público;
+- hospitais querem pesquisar resultados de tratamentos sem expor prontuários.
+
+Nenhuma das partes pode simplesmente **enviar** os dados para a outra: há **privacidade**, **LGPD/GDPR**, contratos e segredos comerciais. A solução antiga era contratar um terceiro de confiança ou montar ambientes complexos de troca de dados.
+
+[↑ Índice](#índice)
+
+### O que é o Clean Rooms
+
+O **AWS Clean Rooms** cria uma **"sala limpa"** de dados: um ambiente de **colaboração** em que várias partes analisam o **conjunto combinado** dos seus dados **sem copiar nem expor** os dados brutos umas às outras.
+
+- **Collaboration:** o espaço compartilhado entre os membros (até dezenas de participantes), com papéis definidos: quem pode **consultar**, quem **recebe os resultados** e quem **paga** pelo processamento.
+- **Os dados não saem da origem:** cada parte associa **tabelas configuradas** que apontam para os seus dados no **S3 / Glue Data Catalog** (ou em outras fontes suportadas, como Snowflake). Nada é copiado para a outra conta.
+- **Analysis rules:** cada dono de dados define **o que pode ser feito** com a sua tabela:
+  - **aggregation:** só resultados **agregados** (COUNT, SUM, AVG), com **limites mínimos** de agregação (ex: grupos com pelo menos 100 pessoas), para que ninguém identifique indivíduos;
+  - **list:** listar a **interseção** (ex: quais segmentos existem nos dois lados), sem as linhas originais;
+  - **custom:** apenas consultas ou templates **previamente aprovados**.
+- **Privacidade reforçada:**
+  - **differential privacy:** adiciona "ruído" matemático aos resultados para impedir a reidentificação de pessoas;
+  - **computação criptográfica** (C3R): os dados podem ser **criptografados** antes de entrar na colaboração e continuar protegidos durante a análise.
+- **Clean Rooms ML:** modelos de **lookalike** (encontrar públicos parecidos) treinados sem compartilhar os dados.
+- **Auditoria:** consultas registradas, com log disponível para os membros.
+
+![Diagrama AWS Clean Rooms - collaboration entre duas contas sem copiar os dados brutos](./img/aws-clean-rooms/aws-clean-rooms-01.png)
+
+> **Obs:** a diferença para outras formas de compartilhar dados: o **Lake Formation** e o **Redshift data sharing** dão **acesso às tabelas** (a outra conta lê os dados). O **Data Exchange** **entrega ou vende** os dados. O **Clean Rooms** permite **analisar juntos sem que ninguém veja os dados do outro**.
+
+[↑ Índice](#índice)
+
+### Dicas para a prova
+
+- "Duas empresas querem analisar dados **em conjunto** sem **compartilhar os dados brutos**" → **AWS Clean Rooms**.
+- "Medir a **sobreposição de públicos** entre anunciante e publisher, protegendo PII" → Clean Rooms com **aggregation/list analysis rules**.
+- "Impedir a **reidentificação** de indivíduos nos resultados" → **differential privacy** (e limites mínimos de agregação).
+- "Dar a outra conta **acesso de leitura** às tabelas do data lake" → **Lake Formation** (não é Clean Rooms).
+
+[↑ Índice](#índice)
+
 ## Pipelines de dados de ponta a ponta
 
 ### Camada de tempo real
@@ -1399,6 +1533,9 @@ Resumo das comparações que mais aparecem nas questões. Os detalhes estão nas
 | Lambda, Glue ou EMR para transformar? | [Comparação](#glue-vs-emr-vs-lambda-para-transformação) |
 | Acesso por coluna, linha ou célula; LF-Tags | [Lake Formation](#o-que-é-o-lake-formation) |
 | Compartilhar tabelas entre contas, data mesh | [Cross-account](#compartilhamento-entre-contas-e-data-mesh) |
+| UPDATE/DELETE, time travel e vários motores sobre o lake | [Lakehouse com Iceberg](#iceberg-na-aws) |
+| Dados de SaaS (Salesforce, SAP) para o S3 sem código | [AppFlow](#o-que-é-o-appflow) |
+| Analisar dados com outra empresa sem compartilhar os brutos | [Clean Rooms](#o-que-é-o-clean-rooms) |
 
 [↑ Índice](#índice)
 

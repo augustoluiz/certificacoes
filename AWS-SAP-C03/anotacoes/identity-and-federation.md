@@ -1,32 +1,35 @@
 ---
 titulo: Identity and Federation
-certificacao: AWS Certified Solutions Architect - Professional (SAP-C02)
+certificacao: AWS Certified Solutions Architect - Professional (SAP-C03)
 servicos:
   - IAM
   - IAM Access Analyzer
   - AWS STS
+  - IAM Roles Anywhere
   - Amazon Cognito
+  - Amazon Verified Permissions
   - AWS Directory Service
   - AWS Organizations
   - IAM Identity Center
   - AWS Control Tower
   - AWS RAM
 criado-em: 2026-08-23
-atualizado-em: 2026-11-02
+atualizado-em: 2026-12-01
 revisoes: []           # ex.: [2026-08-30, 2026-09-13]
-tags: [sap-c02, identity, federation, security]
+tags: [sap-c03, identity, federation, security]
 ---
 
 # Identity and Federation
 
 > **Escopo:** identidades e permissões (IAM, STS), federação de usuários (SAML, Identity Center, Cognito), diretórios (AWS Directory Service) e governança multi-account (Organizations, Control Tower, RAM).
 >
-> **Por que cai na prova:** a SAP-C02 explora cenários **multi-account**: escolher o mecanismo de federação certo, combinar SCPs, RCPs, permission boundaries e resource-based policies, decidir entre role cross-account, resource-based policy e RAM, e montar uma landing zone com o **menor esforço operacional**.
+> **Por que cai na prova:** a SAP-C03 explora cenários **multi-account**: escolher o mecanismo de federação certo, combinar SCPs, RCPs, permission boundaries e resource-based policies, decidir entre role cross-account, resource-based policy e RAM, e montar uma landing zone com o **menor esforço operacional**.
 
 ## Índice
 
-- **Identidades e permissões:** [AWS IAM](#aws-identity-and-access-management-iam) · [IAM Access Analyzer](#iam-access-analyzer) · [AWS STS](#aws-security-token-service-sts)
+- **Identidades e permissões:** [AWS IAM](#aws-identity-and-access-management-iam) · [IAM Access Analyzer](#iam-access-analyzer) · [AWS STS](#aws-security-token-service-sts) · [IAM Roles Anywhere](#iam-roles-anywhere)
 - **Federação e diretórios:** [Identity Federation e Amazon Cognito](#identity-federation-e-amazon-cognito) · [AWS IAM Identity Center](#aws-iam-identity-center) · [AWS Directory Service](#aws-directory-service)
+- **Autorização na aplicação:** [Amazon Verified Permissions](#amazon-verified-permissions)
 - **Multi-account:** [AWS Organizations](#aws-organizations) · [AWS Control Tower](#aws-control-tower) · [AWS RAM](#aws-resource-access-manager-ram)
 - **Revisão:** [Qual serviço usar](#revisão-qual-serviço-usar)
 
@@ -338,6 +341,69 @@ O STS tem um endpoint **global** (`sts.amazonaws.com`, servido em `us-east-1`) e
 
 [↑ Índice](#índice)
 
+## IAM Roles Anywhere
+
+### Contexto: workloads fora da AWS precisam de credenciais
+
+Dentro da AWS, uma aplicação nunca precisa guardar access keys: a **instance role** do EC2, a **task role** do ECS ou a **execution role** do Lambda entregam credenciais temporárias automaticamente. Mas muitas cargas rodam **fora da AWS** e precisam chamar APIs da AWS:
+
+- servidores **on-premises** (ex: um job que envia arquivos para o S3);
+- máquinas em **outra nuvem** (cenário **multi-cloud**);
+- dispositivos e servidores de **parceiros**.
+
+A solução antiga era criar um **IAM user** com **access keys de longa duração** e guardá-las no servidor. Isso é exatamente o que a AWS recomenda evitar: chaves que não expiram, que são copiadas para arquivos de configuração e que vazam.
+
+[↑ Índice](#índice)
+
+### O que é o IAM Roles Anywhere
+
+O **IAM Roles Anywhere** permite que workloads **fora da AWS** obtenham **credenciais temporárias** de uma IAM role usando um **certificado X.509** como prova de identidade. É a mesma ideia do `AssumeRole`, mas a autenticação é feita pelo certificado (que a empresa normalmente já tem, pela sua PKI interna) em vez de uma access key.
+
+> **PKI** (*Public Key Infrastructure*) é a estrutura de certificados digitais de uma empresa: uma **autoridade certificadora** (CA) emite certificados para servidores e pessoas, e quem confia na CA confia nos certificados emitidos por ela.
+
+**Componentes:**
+
+- **Trust anchor:** a **CA** em que a AWS deve confiar. Pode ser uma CA do **AWS Private CA** ou uma **CA externa** (o certificado da CA da empresa é registrado no trust anchor).
+- **Profile:** define **quais roles** podem ser assumidas e permite aplicar **session policies** e duração da sessão.
+- **Role:** uma IAM role comum, com trust policy que confia no principal `rolesanywhere.amazonaws.com`. Conditions da trust policy podem restringir **quais certificados** podem assumir a role (ex: pelo `CN` do subject, via `aws:PrincipalTag/x509Subject/CN`).
+- **Credential helper:** ferramenta (`aws_signing_helper`) instalada no servidor e configurada como `credential_process` no SDK/CLI. Ela assina a requisição com a **chave privada** do certificado e devolve as credenciais temporárias, de forma **transparente** para a aplicação.
+- **Revogação:** importar uma **CRL** (*Certificate Revocation List*) para bloquear certificados comprometidos.
+
+**Fluxo:**
+
+1. O servidor apresenta o **certificado** e uma assinatura feita com a chave privada.
+2. O Roles Anywhere valida o certificado contra o **trust anchor** (e a CRL).
+3. Se válido, chama o STS e devolve **credenciais temporárias** da role definida no profile.
+4. A aplicação usa as credenciais normalmente. Todas as chamadas aparecem no **CloudTrail**.
+
+![Diagrama IAM Roles Anywhere - certificado X.509, trust anchor, profile e credenciais temporárias](./img/iam-roles-anywhere/iam-roles-anywhere-01.png)
+
+> **Obs:** IAM Roles Anywhere é para **workloads** (máquinas, aplicações). Para **pessoas**, a resposta continua sendo federação (Identity Center, SAML).
+
+[↑ Índice](#índice)
+
+### Workloads de outras nuvens e de Kubernetes
+
+| Origem do workload | Como obter credenciais AWS sem access keys |
+|---|---|
+| Servidor **on-premises** com certificado da PKI interna | **IAM Roles Anywhere** |
+| Workload em **outra nuvem** que tem um token **OIDC** (ex: identidade gerenciada do provedor) | **Web identity federation** (`AssumeRoleWithWebIdentity`) com um **OIDC provider** no IAM |
+| Pipeline de CI/CD externo com OIDC (ex: GitHub Actions) | **OIDC provider** no IAM + `AssumeRoleWithWebIdentity` |
+| Pods do **EKS** | **EKS Pod Identity** (ou IRSA) |
+| Servidor on-premises **gerenciado pelo Systems Manager** | **Hybrid activation** do SSM (credenciais da role do SSM) |
+
+[↑ Índice](#índice)
+
+### Dicas para a prova
+
+- "Servidores **on-premises** precisam acessar o S3 **sem access keys de longa duração**" → **IAM Roles Anywhere** com certificados X.509.
+- "A empresa já tem uma **PKI/CA interna**" → registrar a CA como **trust anchor** (ou usar o **AWS Private CA**).
+- "Bloquear um servidor comprometido" → **revogar o certificado** (CRL importada no Roles Anywhere).
+- "Limitar **quais servidores** assumem cada role" → condition na **trust policy** sobre os atributos do certificado (subject/CN).
+- "Workload em outra nuvem com **token OIDC**" → **OIDC provider** + `AssumeRoleWithWebIdentity` (não precisa de certificado).
+
+[↑ Índice](#índice)
+
 ## Identity Federation e Amazon Cognito
 
 - Principais conceitos:
@@ -417,6 +483,27 @@ O Amazon Cognito tem **dois componentes** independentes, que podem ser usados se
 
 > **Obs:** O **ALB** pode autenticar usuários diretamente com um **User Pool** (ou qualquer IdP OIDC) antes de encaminhar a requisição para os targets, sem mudar o código da aplicação.
 
+### Cognito em aplicações multi-tenant
+
+Em um SaaS **multi-tenant**, cada cliente (o *tenant*, ex: uma empresa que assina o produto) tem seus próprios usuários, e **nenhum tenant pode ver dados de outro**. O primeiro passo do isolamento é saber, em cada requisição, **a qual tenant o usuário pertence**: o **contexto do tenant**. O Cognito oferece algumas formas de organizar isso:
+
+| Modelo | Como funciona | Quando usar |
+|---|---|---|
+| **User pool por tenant** | Cada tenant tem o próprio user pool (políticas de senha, MFA e IdP próprios) | Poucos tenants, requisitos de isolamento ou de configuração muito diferentes. Atenção à **quota** de user pools por conta |
+| **App client por tenant** | Um user pool, com um app client por tenant (ex: cada tenant com o seu IdP SAML) | Tenants que trazem o **próprio IdP corporativo** |
+| **Grupos por tenant** | Um user pool, com um grupo por tenant | Poucos tenants, controle simples |
+| **Atributo customizado** | Um user pool compartilhado, com `custom:tenant_id` em cada usuário | **Muitos tenants**, modelo **pool** com menor esforço |
+
+**Como o contexto do tenant chega ao backend:**
+
+1. O usuário faz login e o token **JWT** traz o `tenant_id` (como atributo ou adicionado por um **Lambda trigger de pre token generation**).
+2. O **API Gateway** valida o token (Cognito authorizer ou Lambda authorizer) e repassa o contexto do tenant.
+3. O backend usa o `tenant_id` para **isolar os dados**:
+   - assumindo uma role com **session tag** `tenant_id` (**ABAC**), e a policy só libera itens do DynamoDB com `dynamodb:LeadingKeys` igual ao tenant, ou o prefixo do tenant no S3;
+   - ou aplicando **row-level security** no banco (ex: PostgreSQL RLS por `tenant_id`).
+
+> **Obs:** nunca confie em um `tenant_id` enviado pelo **cliente** no corpo da requisição. O contexto deve vir do **token assinado**. Os padrões gerais de isolamento (silo, pool, bridge) estão em [compute-and-load-balancing.md](compute-and-load-balancing.md#arquiteturas-multi-tenant).
+
 ### Custom Identity Broker
 
 Usado quando o **IdP corporativo não é compatível com SAML 2.0** (nem OIDC). A empresa desenvolve uma aplicação (**broker**) que:
@@ -438,6 +525,72 @@ Usado quando o **IdP corporativo não é compatível com SAML 2.0** (nem OIDC). 
 - "Federação de funcionários com o IdP corporativo **SAML 2.0** em uma conta" → **SAML 2.0** + `AssumeRoleWithSAML`. Em **várias contas** → **IAM Identity Center**.
 - "IdP corporativo **não suporta SAML**" → **custom identity broker**.
 - "Web identity federation **sem Cognito**" ainda funciona (`AssumeRoleWithWebIdentity`), mas a AWS recomenda o **Cognito**.
+- "SaaS com **milhares de tenants** no mesmo user pool" → atributo **`custom:tenant_id`** no token + **ABAC** com session tags para isolar os dados.
+- "Cada tenant usa o **próprio IdP SAML**" → **app client** (ou user pool) por tenant, federando com o IdP do tenant.
+
+[↑ Índice](#índice)
+
+## Amazon Verified Permissions
+
+### Contexto: autorização dentro da aplicação
+
+O IAM controla o acesso às **APIs da AWS** (quem pode ler um bucket, quem pode iniciar uma instância). Mas a **aplicação** também precisa de regras de autorização próprias, sobre os **seus** objetos de negócio:
+
+- "o gerente pode aprovar reembolsos de até R$ 5.000 do **seu** departamento";
+- "o usuário só pode editar documentos que ele criou ou que foram compartilhados com ele";
+- "usuários do tenant A não podem ver nada do tenant B".
+
+Normalmente essas regras ficam **espalhadas pelo código** em `if`s, difíceis de auditar e de mudar. O **Amazon Verified Permissions** tira essa lógica do código e a centraliza em **políticas**.
+
+[↑ Índice](#índice)
+
+### O que é o Verified Permissions
+
+É um serviço gerenciado de **autorização refinada** (*fine-grained authorization*) para aplicações. As regras são escritas em **Cedar**, uma linguagem de políticas open source criada pela AWS, e avaliadas pelo serviço a cada requisição.
+
+- **Policy store:** o repositório de políticas de uma aplicação (ou de um tenant).
+- **Schema:** define os tipos de entidade (usuário, documento, pasta) e as ações (ver, editar, aprovar), permitindo **validar** as políticas.
+- **Políticas Cedar:** `permit` e `forbid` com condições sobre **principal**, **ação**, **recurso** e **contexto**. Suportam **RBAC** (por papel) e **ABAC** (por atributos). Como no IAM, um `forbid` sempre vence um `permit`.
+- **Identity source:** integração com um **Cognito user pool** ou um IdP OIDC: o token do usuário vira o principal das políticas.
+- **API `IsAuthorized`:** a aplicação pergunta "este principal pode fazer esta ação neste recurso?" e recebe **Allow** ou **Deny**.
+
+**Exemplo de política Cedar:**
+
+```cedar
+permit (
+  principal in Role::"gerente",
+  action == Action::"aprovarReembolso",
+  resource
+)
+when { resource.valor <= 5000 && resource.departamento == principal.departamento };
+```
+
+**Integrações comuns:**
+
+- **API Gateway** com um **Lambda authorizer** que consulta o Verified Permissions (o console gera esse authorizer automaticamente a partir de um Cognito user pool);
+- **multi-tenant:** um **policy store por tenant** (isolamento forte, políticas customizáveis por cliente) ou um policy store **compartilhado** com o tenant como atributo;
+- **auditoria:** cada decisão de autorização pode ser registrada no **CloudTrail**.
+
+![Diagrama Amazon Verified Permissions - Cognito, API Gateway, Lambda authorizer e políticas Cedar](./img/amazon-verified-permissions/amazon-verified-permissions-01.png)
+
+[↑ Índice](#índice)
+
+### Verified Permissions × IAM × Verified Access
+
+| | IAM | Verified Permissions | Verified Access |
+|---|---|---|---|
+| Protege | APIs e recursos **da AWS** | Ações e objetos **da aplicação** | **Acesso de rede** a aplicações corporativas (sem VPN) |
+| Quem decide | Policies do IAM | Políticas **Cedar** | Políticas Cedar sobre identidade e **postura do dispositivo** |
+| Pergunta típica | "Esta role pode ler este bucket?" | "Este usuário pode aprovar este pedido?" | "Este funcionário pode abrir o app interno a partir deste notebook?" |
+
+[↑ Índice](#índice)
+
+### Dicas para a prova
+
+- "Regras de **autorização da aplicação** espalhadas no código; centralizar, auditar e mudar sem deploy" → **Amazon Verified Permissions**.
+- "Autorização **refinada** baseada em papéis **e atributos** do usuário e do recurso" → Verified Permissions com **Cedar** (RBAC + ABAC).
+- "Proteger uma API do API Gateway com regras por usuário e recurso, usando o Cognito" → **Lambda authorizer** + **Verified Permissions** com o user pool como **identity source**.
+- "Acesso **sem VPN** a aplicações internas, considerando o dispositivo" → **Verified Access**, não Verified Permissions.
 
 [↑ Índice](#índice)
 
@@ -967,6 +1120,9 @@ Resumo das comparações que mais aparecem nas questões. Os detalhes estão nas
 | **Cadastro e login** de usuários de um app web/mobile | [Cognito User Pool](#user-pools-vs-identity-pools) |
 | Usuários do app acessando **S3/DynamoDB diretamente** | [Cognito Identity Pool](#user-pools-vs-identity-pools) |
 | **Empresa terceira** acessando a conta | [Cross-account role + External ID](#external-id-e-o-problema-do-confused-deputy) |
+| Servidores **on-premises** ou de outra nuvem acessando a AWS sem access keys | [IAM Roles Anywhere](#iam-roles-anywhere) (certificado X.509) ou OIDC provider |
+| Isolar usuários de vários **tenants** em um SaaS | [Cognito multi-tenant](#cognito-em-aplicações-multi-tenant) + ABAC |
+| **Autorização refinada** dentro da aplicação (regras de negócio) | [Amazon Verified Permissions](#amazon-verified-permissions) |
 
 ### Diretórios
 

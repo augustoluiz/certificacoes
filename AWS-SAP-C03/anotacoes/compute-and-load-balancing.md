@@ -1,6 +1,6 @@
 ---
 titulo: Compute and Load Balancing
-certificacao: AWS Certified Solutions Architect - Professional (SAP-C02)
+certificacao: AWS Certified Solutions Architect - Professional (SAP-C03)
 servicos:
   - Amazon EC2
   - Amazon EC2 Auto Scaling
@@ -26,17 +26,18 @@ servicos:
   - AWS Outposts
   - AWS Wavelength
   - AWS Local Zones
+  - Service Quotas
 criado-em: 2026-11-05
-atualizado-em: 2026-11-14
+atualizado-em: 2026-12-01
 revisoes: []           # ex.: [2026-08-30, 2026-09-13]
-tags: [sap-c02, compute, containers, serverless, load-balancing, dns, hybrid, edge, hpc]
+tags: [sap-c03, compute, containers, serverless, load-balancing, dns, hybrid, edge, hpc]
 ---
 
 # Compute and Load Balancing
 
 > **Escopo:** computação na AWS (EC2, Auto Scaling, Spot, HPC), containers (ECS, EKS, Fargate, ECR), serverless (Lambda, API Gateway, AppSync), tráfego e balanceamento (Elastic Load Balancing, Route 53, Global Accelerator) e computação híbrida e de borda (Outposts, Wavelength, Local Zones).
 >
-> **Por que cai na prova:** a SAP-C02 cobra a escolha da **computação certa** para cada carga (EC2, containers ou serverless) com o **menor custo** (Savings Plans, Spot, rightsizing) e o **menor esforço operacional**, arquiteturas **resilientes e multi-região** (Auto Scaling, load balancers, Route 53, Global Accelerator), **deploys sem indisponibilidade** e os detalhes de integração que diferenciam as respostas: roles IAM, rede, limites, health checks e failover.
+> **Por que cai na prova:** a SAP-C03 cobra a escolha da **computação certa** para cada carga (EC2, containers ou serverless) com o **menor custo** (Savings Plans, Spot, rightsizing) e o **menor esforço operacional**, arquiteturas **resilientes e multi-região** (Auto Scaling, load balancers, Route 53, Global Accelerator), **deploys sem indisponibilidade** e os detalhes de integração que diferenciam as respostas: roles IAM, rede, limites, health checks e failover.
 
 ## Índice
 
@@ -46,6 +47,7 @@ tags: [sap-c02, compute, containers, serverless, load-balancing, dns, hybrid, ed
 - **Tráfego global:** [AWS Global Accelerator](#aws-global-accelerator) · [Amazon Route 53](#amazon-route-53)
 - **Load balancing:** [Elastic Load Balancing (ELB)](#elastic-load-balancing-elb)
 - **Híbrido e borda:** [AWS Outposts](#aws-outposts) · [AWS Wavelength](#aws-wavelength) · [AWS Local Zones](#aws-local-zones)
+- **Padrões de arquitetura:** [Arquiteturas multi-tenant](#arquiteturas-multi-tenant) · [Padrões de resiliência e quotas](#padrões-de-resiliência-e-quotas)
 - **Revisão:** [Qual serviço usar](#revisão-qual-serviço-usar)
 
 > **Mapa mental:** [visão geral dos temas no NotebookLM](https://notebooklm.link.google/EBcXYA0BUWTk) (requer login no Google).
@@ -71,7 +73,7 @@ O Amazon EC2 oferece **servidores virtuais** (instâncias) sob demanda na AWS. E
 | Logs e métricas no CloudWatch automaticamente | Métricas básicas automáticas; **logs, memória e disco** exigem o **CloudWatch agent** |
 | A AWS aplica os patches do runtime | **Você** aplica os patches do SO (ex: **SSM Patch Manager**) |
 
-Na SAP-C02, o foco não é como criar uma instância, e sim **escolher** o tipo de instância, a **opção de compra**, o **posicionamento** e a estratégia de **resiliência** certos para cada cenário, com o menor custo e esforço operacional.
+Na SAP-C03, o foco não é como criar uma instância, e sim **escolher** o tipo de instância, a **opção de compra**, o **posicionamento** e a estratégia de **resiliência** certos para cada cenário, com o menor custo e esforço operacional.
 
 - As instâncias rodam no **AWS Nitro System**: hardware dedicado para rede, armazenamento e segurança, que entrega desempenho próximo ao bare metal e isola a instância até mesmo dos operadores da AWS.
 - Cada instância roda em uma **Availability Zone**. A alta disponibilidade vem de distribuir instâncias em **várias AZs** (normalmente com **Auto Scaling** e **load balancer**).
@@ -628,7 +630,7 @@ São três nomes parecidos para coisas diferentes, e a prova usa isso:
 
 ## Auto Scaling Update Strategies
 
-Uma aplicação rodando em um ASG atrás de um load balancer precisa, de tempos em tempos, de uma **nova versão**: código novo, uma golden AMI com patches de segurança, outro tipo de instância, uma configuração diferente. A pergunta é **como trocar a frota inteira sem derrubar a aplicação**, e com que nível de risco. Não existe uma resposta única. Cada estratégia troca **velocidade**, **custo** e **segurança** de um jeito diferente, e a SAP-C02 costuma descrever um requisito ("rollback imediato", "sem custo extra", "testar com 10% dos usuários") e pedir a estratégia que o atende.
+Uma aplicação rodando em um ASG atrás de um load balancer precisa, de tempos em tempos, de uma **nova versão**: código novo, uma golden AMI com patches de segurança, outro tipo de instância, uma configuração diferente. A pergunta é **como trocar a frota inteira sem derrubar a aplicação**, e com que nível de risco. Não existe uma resposta única. Cada estratégia troca **velocidade**, **custo** e **segurança** de um jeito diferente, e a SAP-C03 costuma descrever um requisito ("rollback imediato", "sem custo extra", "testar com 10% dos usuários") e pedir a estratégia que o atende.
 
 > **Paralelo com o Lambda:** você provavelmente já conhece esses conceitos pelo Lambda. Ao publicar uma **versão** nova e mudar o **alias** com pesos (ex: 90% na v1 e 10% na v2), você faz um **canary**. O **CodeDeploy** automatiza isso com configurações como `Canary10Percent5Minutes` ou `Linear10PercentEvery1Minute`, e faz rollback automático por alarmes. No EC2, a ideia é a mesma. A diferença é que o "alias" passa a ser um **load balancer**, um **target group** ou um **registro DNS**, e as "versões" passam a ser **grupos de instâncias** que levam minutos para subir.
 
@@ -1465,7 +1467,7 @@ Os serviços de containers da AWS se organizam em **camadas**. Quase toda escolh
 
 O **Amazon ECS** é o orquestrador de **containers** da AWS. Ele decide **onde** cada container roda, mantém a quantidade certa rodando, substitui os que falham, conecta-os ao load balancer e faz deploy de versões novas. É um serviço **regional**, sem custo próprio: paga-se a computação usada, seja EC2 ou Fargate.
 
-Na SAP-C02, o ECS aparece principalmente em três tipos de questão:
+Na SAP-C03, o ECS aparece principalmente em três tipos de questão:
 - **modernização**: levar uma aplicação monolítica ou on-premises para containers;
 - **escolha de computação**: EC2, Fargate ou Lambda;
 - **detalhes de arquitetura**: as roles IAM corretas, a rede, a escala e o deploy sem indisponibilidade.
@@ -1734,6 +1736,27 @@ O registry de imagens da AWS, integrado ao IAM. Os pontos que caem na prova:
 - **Pull through cache:** espelha imagens de registries públicos (Docker Hub, ECR Public, Quay...) no ECR privado. Evita limites de taxa e dependência da internet.
 - **Acesso privado:** com **VPC endpoints** do ECR (`ecr.api`, `ecr.dkr`) e do **S3** (gateway, porque as camadas das imagens ficam no S3), tasks em subnets privadas baixam imagens **sem NAT Gateway**.
 
+**Scan de imagens em detalhe:**
+
+| | Basic scanning | Enhanced scanning |
+|---|---|---|
+| Motor | Base de CVEs do próprio ECR | **Amazon Inspector** |
+| O que analisa | Pacotes do **sistema operacional** | Sistema operacional **e** pacotes de **linguagens** (npm, pip, Maven...) |
+| Quando | **No push** ou manual | **No push** e **contínuo**: reavalia as imagens quando surge um CVE novo |
+| Configuração | Por registry, com filtros de repositório | Por registry; em multi-conta, pelo **admin delegado do Inspector** |
+
+- Os findings geram eventos no **EventBridge**, que podem **bloquear a promoção** da imagem no pipeline ou abrir um ticket.
+- O resultado também chega ao **Security Hub** para a visão consolidada.
+- Para garantir que só imagens **confiáveis** rodem, as imagens podem ser **assinadas** (AWS Signer com Notation) e a assinatura **verificada** antes do deploy (ex: política de admissão no EKS). Ver [iac-and-cicd.md](iac-and-cicd.md#devsecops).
+
+**Lifecycle policies em detalhe:** cada regra tem uma **prioridade** e um critério, avaliados em ordem:
+
+- **imagens sem tag** (*untagged*) há mais de N dias → expirar (sobram de builds que sobrescreveram a tag);
+- manter só as **últimas N imagens** com um prefixo de tag (ex: `dev-`);
+- expirar imagens com mais de N dias desde o push.
+
+A política pode ser **testada** (preview) antes de aplicada, e a limpeza reduz o custo de storage e o ruído nos scans.
+
 [↑ Índice](#índice)
 
 ### Padrões comuns com ECS
@@ -1793,7 +1816,7 @@ O **Amazon EKS** é o **Kubernetes gerenciado** da AWS. Ele resolve o mesmo prob
 
 Para entender o EKS, é preciso primeiro entender o Kubernetes, que tem vocabulário e jeito de funcionar próprios. Esta seção começa pelos conceitos do Kubernetes, sem AWS, compara-os com o que você já viu no ECS, e só depois mostra o que o EKS acrescenta.
 
-Na SAP-C02, o EKS aparece em cenários de:
+Na SAP-C03, o EKS aparece em cenários de:
 - **portabilidade e padronização**: "a empresa já usa Kubernetes on-premises", "quer evitar dependência de um provedor";
 - **migração** de clusters existentes;
 - **detalhes de integração com a AWS**: rede (IPs de pods), IAM por pod, load balancers, armazenamento e escala.
@@ -2151,7 +2174,7 @@ O Kubernetes lança uma versão menor (*minor*) a cada ~4 meses, e versões anti
 
 O **AWS Lambda** executa código **sob demanda, acionado por eventos**, sem servidores para gerenciar: a AWS cuida da capacidade, da escala, da alta disponibilidade multi-AZ e dos patches do runtime. A cobrança é por **requisição** e por **duração × memória** (GB-segundo), e uma função sem uso não custa nada.
 
-O uso diário de Lambda é parecido em qualquer projeto. Na SAP-C02, o que diferencia uma resposta certa de uma errada são os **detalhes de comportamento**:
+O uso diário de Lambda é parecido em qualquer projeto. Na SAP-C03, o que diferencia uma resposta certa de uma errada são os **detalhes de comportamento**:
 - **como** a função é invocada, e o que isso muda em retries e erros;
 - **quanto** ela pode escalar e como proteger os sistemas que ela chama;
 - como lidar com **cold start**, **VPC** e **bancos relacionais**;
@@ -2395,7 +2418,7 @@ São **duas políticas diferentes**, e a prova costuma testar qual usar:
 
 O **Amazon API Gateway** é a "porta da frente" gerenciada para APIs. Ele recebe as requisições dos clientes e cuida de tudo que fica **antes** do código: autenticação, limites de uso, validação, transformação, cache e logs. Depois, encaminha cada requisição para o **backend**, seja Lambda, um serviço HTTP, um container em VPC ou até um serviço AWS diretamente. É serverless: escala sozinho e cobra por requisição (e por hora, no caso de cache e conexões WebSocket).
 
-Na SAP-C02, o API Gateway aparece em perguntas sobre:
+Na SAP-C03, o API Gateway aparece em perguntas sobre:
 - **qual tipo de API** escolher (REST, HTTP ou WebSocket) e **qual tipo de endpoint** (edge, regional ou privado);
 - **segurança** (autorizadores, resource policies, WAF, mTLS) e **proteção do backend** (throttling, usage plans, cache);
 - **integração** com recursos privados na VPC (VPC Link) e com serviços AWS **sem Lambda no meio**;
@@ -2604,7 +2627,7 @@ Em uma API HTTP comum, o servidor só responde quando o cliente pergunta. Em uma
 
 O **AWS AppSync** é um serviço gerenciado de APIs **GraphQL**, com recursos de **tempo real** (*subscriptions*). Ele recebe as consultas dos clientes, busca os dados em **várias fontes** (DynamoDB, Lambda, Aurora, OpenSearch, APIs HTTP...) e devolve **exatamente** os campos pedidos, em uma única resposta. Assim como o API Gateway, é serverless: escala sozinho e cobra por operação e por mensagens e conexões em tempo real.
 
-Na SAP-C02, o AppSync aparece em cenários de:
+Na SAP-C03, o AppSync aparece em cenários de:
 - **aplicações web e mobile** que precisam juntar dados de várias fontes em uma tela, com o mínimo de chamadas;
 - **tempo real**: chat, placares, colaboração, notificações;
 - **escolha entre REST e GraphQL**: API Gateway ou AppSync;
@@ -2775,7 +2798,7 @@ O **AWS Global Accelerator** melhora a **disponibilidade** e o **desempenho** de
 
 Ele não guarda nada em cache e não entende HTTP: é um **proxy de rede** (camada 4, **TCP e UDP**). Isso o torna útil para **qualquer protocolo**, incluindo jogos, VoIP, IoT, MQTT e bancos de dados.
 
-Na SAP-C02, ele aparece em cenários de:
+Na SAP-C03, ele aparece em cenários de:
 - **IPs fixos** que clientes ou parceiros precisam liberar no firewall;
 - **failover entre regiões em segundos**, sem depender de cache DNS;
 - **desempenho global** para tráfego **não HTTP** (TCP/UDP);
@@ -2881,7 +2904,7 @@ Os três podem ser **combinados**. Por exemplo, CloudFront para o site, Global A
 
 ## Amazon Route 53
 
-O **Amazon Route 53** é o serviço de **DNS** da AWS: ele traduz nomes (`api.empresa.com`) em endereços (IPs, load balancers, distribuições CloudFront). Mas, na SAP-C02, ele é bem mais do que uma "lista telefônica". O Route 53 é uma ferramenta de **roteamento de tráfego** e de **disaster recovery**. Ele decide **para qual região, ambiente ou endpoint** cada usuário vai, conforme latência, localização, pesos e **saúde** dos endpoints, e tira automaticamente do ar os que falham.
+O **Amazon Route 53** é o serviço de **DNS** da AWS: ele traduz nomes (`api.empresa.com`) em endereços (IPs, load balancers, distribuições CloudFront). Mas, na SAP-C03, ele é bem mais do que uma "lista telefônica". O Route 53 é uma ferramenta de **roteamento de tráfego** e de **disaster recovery**. Ele decide **para qual região, ambiente ou endpoint** cada usuário vai, conforme latência, localização, pesos e **saúde** dos endpoints, e tira automaticamente do ar os que falham.
 
 O nome vem da **porta 53**, a porta padrão do DNS. É um serviço **global**, com SLA de **100% de disponibilidade** para o plano de dados.
 
@@ -3239,7 +3262,7 @@ Ele existe para os casos em que **a nuvem não pode ficar longe**:
 - **Residência de dados:** regulações que exigem que certos dados fiquem **em um país ou em um prédio** onde não há região AWS.
 - **Migração gradual:** modernizar aplicações para as APIs da AWS **antes** de movê-las para a região, mantendo-as perto das dependências on-premises.
 
-Na SAP-C02, o Outposts aparece em cenários **híbridos**: "a aplicação precisa de latência de um dígito de milissegundo com o sistema da fábrica", "os dados não podem sair do país", "padronizar on-premises e nuvem com as mesmas APIs".
+Na SAP-C03, o Outposts aparece em cenários **híbridos**: "a aplicação precisa de latência de um dígito de milissegundo com o sistema da fábrica", "os dados não podem sair do país", "padronizar on-premises e nuvem com as mesmas APIs".
 
 > **Comparação com o resto deste arquivo:** o EKS e o ECS já apareceram com opções on-premises: **EKS Anywhere**, **EKS Hybrid Nodes** e **ECS Anywhere**, todas rodando no **seu** hardware. O Outposts é diferente: o **hardware é da AWS**, gerenciado por ela, e executa os serviços AWS de verdade (EC2, EBS, S3, RDS...), não só containers.
 
@@ -3352,7 +3375,7 @@ O **AWS Wavelength** coloca computação e armazenamento da AWS **dentro da rede
 
 O 5G reduz bastante a latência entre o **aparelho** e a **antena**. Mas, se a aplicação está em uma região AWS, o tráfego ainda precisa sair da rede da operadora, atravessar a **internet** e chegar à região, e esse trecho anula boa parte do ganho. O Wavelength elimina esse trecho: o tráfego do dispositivo **não sai da rede da operadora** até chegar à aplicação. Esse conceito é chamado de *mobile edge computing* (MEC).
 
-Na SAP-C02, ele aparece em cenários com **dispositivos móveis em 5G** que exigem latência ultrabaixa:
+Na SAP-C03, ele aparece em cenários com **dispositivos móveis em 5G** que exigem latência ultrabaixa:
 - **jogos** e streaming em nuvem;
 - **realidade aumentada e virtual**;
 - **veículos conectados**;
@@ -3428,7 +3451,7 @@ As **AWS Local Zones** são extensões de uma região AWS instaladas em **grande
 
 O motivo é geográfico. Um estúdio em Los Angeles usando a região **us-west-2** (Oregon) tem algumas dezenas de milissegundos de latência, o que é imperceptível para um site, mas inviável para um artista editando vídeo em uma estação de trabalho remota ou para um jogo competitivo. Com uma Local Zone em Los Angeles, os mesmos recursos AWS ficam **na mesma cidade** dos usuários.
 
-Na SAP-C02, as Local Zones aparecem em cenários de **latência ultrabaixa para usuários finais** de uma cidade específica:
+Na SAP-C03, as Local Zones aparecem em cenários de **latência ultrabaixa para usuários finais** de uma cidade específica:
 - edição de vídeo e renderização;
 - jogos e streaming ao vivo;
 - AR/VR e inferência de ML em tempo real;
@@ -3480,6 +3503,123 @@ Na SAP-C02, as Local Zones aparecem em cenários de **latência ultrabaixa para 
 - "Dispositivos móveis **5G**" → **Wavelength**, não Local Zones. "Latência com sistemas **on-premises** no próprio prédio" → **Outposts**.
 - "Resiliência de uma aplicação em Local Zone" → segunda Local Zone ou **failover para a região** (Route 53/Global Accelerator), com dados na região.
 - "Serviço não disponível na Local Zone (ex: DynamoDB, S3)" → usar o serviço **na região** pela rede privada da VPC.
+
+[↑ Índice](#índice)
+
+## Arquiteturas multi-tenant
+
+### Contexto: um produto, muitos clientes
+
+Uma empresa de **SaaS** (*Software as a Service*) vende o mesmo software para muitos clientes. Cada cliente é um **tenant** (ex: cada empresa que assina um ERP online). A decisão central da arquitetura é **o quanto os tenants compartilham** de infraestrutura:
+
+- compartilhar mais **reduz o custo** e o esforço de operação (um deploy atualiza todos);
+- compartilhar menos **aumenta o isolamento**: segurança, desempenho previsível e compliance.
+
+Dois problemas guiam as decisões:
+
+- **Isolamento de dados:** um tenant **nunca** pode ver dados de outro, nem por bug.
+- **Noisy neighbor** (vizinho barulhento): um tenant que gera muita carga não pode **degradar** os outros.
+
+[↑ Índice](#índice)
+
+### Modelos de isolamento: silo, pool e bridge
+
+| Modelo | Como funciona | Vantagens | Desvantagens |
+|---|---|---|---|
+| **Silo** | Recursos **dedicados** por tenant: conta, VPC, cluster, banco ou tabela próprios | Isolamento forte, custo por tenant fácil de medir, sem noisy neighbor, atende compliance | Custo alto, muitos ambientes para operar e atualizar |
+| **Pool** | Todos os tenants **compartilham** os recursos; o isolamento é **lógico**, pelo `tenant_id` | Custo baixo, uma única infraestrutura, escala eficiente | Isolamento depende da aplicação e das policies; noisy neighbor; custo por tenant mais difícil |
+| **Bridge** (misto) | Algumas camadas em silo e outras em pool (ex: compute compartilhado, banco por tenant) | Equilíbrio entre custo e isolamento | Mais complexidade de desenho |
+
+Um padrão comum é oferecer **tiers**: tenants **básicos** em pool e tenants **premium** (ou regulados) em silo.
+
+![Diagrama arquiteturas multi-tenant - silo, pool e bridge](./img/multi-tenant/multi-tenant-01.png)
+
+[↑ Índice](#índice)
+
+### Isolamento em cada camada
+
+- **Identidade e contexto:** o `tenant_id` vem do **token JWT** assinado (ex: Cognito), nunca de um campo enviado pelo cliente. Ver [Cognito multi-tenant](identity-and-federation.md#cognito-em-aplicações-multi-tenant).
+- **Compute:**
+  - silo: uma **conta** (via Organizations / Control Tower), um **cluster** ou um **namespace** do EKS por tenant;
+  - pool: o mesmo serviço atende todos, com o contexto do tenant em cada requisição.
+- **Dados:**
+
+  | Serviço | Silo | Pool |
+  |---|---|---|
+  | **DynamoDB** | Tabela por tenant | Tabela compartilhada com `tenant_id` na **partition key** + policy com **`dynamodb:LeadingKeys`** |
+  | **RDS / Aurora** | Banco ou instância por tenant | Tabelas compartilhadas com **row-level security** (RLS do PostgreSQL por `tenant_id`) |
+  | **S3** | Bucket por tenant | **Prefixo** por tenant + policy com a session tag do tenant |
+
+- **Acesso aos dados com ABAC:** a aplicação assume uma role passando o `tenant_id` como **session tag**. A policy usa `${aws:PrincipalTag/tenant_id}` para liberar apenas os itens daquele tenant. Assim, mesmo um bug no código **não consegue** ler dados de outro tenant, porque as credenciais não permitem.
+- **Criptografia por tenant:** uma **chave KMS por tenant** (ou por tier) permite que o tenant controle e revogue o acesso aos próprios dados e facilita a **exclusão criptográfica** ao encerrar o contrato.
+- **Rede:** em silo, VPC ou conta por tenant, com **PrivateLink** para expor o serviço a cada cliente sem conectar redes.
+
+[↑ Índice](#índice)
+
+### Noisy neighbor, escala e custo por tenant
+
+- **Throttling por tenant:** **usage plans** e **API keys** do API Gateway com limites por tier.
+- **Filas e concorrência separadas:** filas SQS por tier e **reserved concurrency** na Lambda (padrão *bulkhead*).
+- **Custo por tenant:**
+  - em silo, por **tags** ou **contas**;
+  - em pool, por **métricas de consumo** emitidas pela aplicação (ex: EMF no CloudWatch com o `tenant_id`) combinadas com o CUR, ou com **split cost allocation data** para ECS/EKS.
+  - Ver [cost-optimization.md](cost-optimization.md#chargeback-e-showback).
+- **Onboarding automatizado:** um fluxo (Step Functions + IaC) cria os recursos do tenant novo: usuário admin, policy store, tabela ou conta em silo.
+
+[↑ Índice](#índice)
+
+### Dicas para a prova
+
+- "**Isolamento máximo**, compliance por cliente, custo por tenant exato" → **silo** (conta ou recursos dedicados por tenant).
+- "**Milhares** de tenants pequenos com **menor custo**" → **pool** com `tenant_id` + **ABAC** (session tags) + `dynamodb:LeadingKeys` ou RLS.
+- "Garantir que um **bug** na aplicação não exponha dados de outro tenant" → credenciais **com escopo do tenant** (ABAC), não só filtros no código.
+- "Cliente quer **controlar a chave** dos próprios dados" → **chave KMS por tenant**.
+- "Um tenant grande **degrada** os outros" → **throttling por tier** (usage plans), filas/concorrência separadas, ou mover o tenant para **silo**.
+
+[↑ Índice](#índice)
+
+## Padrões de resiliência e quotas
+
+### Contexto: falhas são normais
+
+Em sistemas distribuídos, algo **sempre** está falhando: uma instância, uma AZ, uma dependência lenta, um pico inesperado. A arquitetura resiliente não tenta evitar toda falha; ela **limita o alcance** da falha (*blast radius*) e **se recupera sozinha** (*self-healing*). Os padrões de mensageria (retry com backoff e jitter, DLQ, bulkhead, circuit breaker) estão em [Padrões de confiabilidade](service-communication.md#padrões-de-confiabilidade). Aqui ficam os padrões de **computação e capacidade**.
+
+[↑ Índice](#índice)
+
+### Padrões de arquitetura
+
+| Padrão | Ideia | Implementação na AWS |
+|---|---|---|
+| **Self-healing** | Detectar e **substituir** o que falhou, sem intervenção humana | **Health checks** do ASG e do ELB (instância trocada), **ECS** substitui tasks não saudáveis, **EKS** reinicia pods, **EC2 auto recovery** |
+| **Estabilidade estática** (*static stability*) | O sistema continua funcionando **sem precisar mudar nada** quando uma AZ cai | Capacidade **pré-provisionada** em cada AZ para aguentar a perda de uma (ex: 3 AZs com 50% cada), em vez de depender de escalar durante a falha |
+| **Arquitetura em células** (*cell-based*) | Dividir o sistema em **cópias independentes** (células), cada uma atendendo um grupo de clientes | Contas, VPCs ou stacks por célula, com uma **camada de roteamento** fina na frente. Uma falha ou deploy ruim atinge **uma célula** |
+| **Shuffle sharding** | Cada cliente usa uma **combinação aleatória** de poucos recursos, então um cliente problemático afeta pouquíssimos outros | Atribuição de workers ou filas por cliente; usado internamente pela AWS (Route 53) |
+| **Load shedding** | Sob sobrecarga, **recusar** parte das requisições rápido em vez de ficar lento para todos | **Throttling** do API Gateway (HTTP 429), rate-based rules do WAF, limites de concorrência |
+| **Degradação graciosa** | Manter as funções **essenciais** quando uma dependência cai | Respostas do **cache** (CloudFront stale content), recomendações desligadas mas checkout funcionando |
+| **Timeouts e retries limitados** | Não esperar para sempre nem multiplicar a carga | Timeouts **menores** que o do chamador, retries com **backoff e jitter** e com **orçamento** (máximo de tentativas) |
+
+[↑ Índice](#índice)
+
+### Service Quotas
+
+Toda conta tem **quotas** (limites) por serviço e por Region: vCPUs On-Demand, concorrência da Lambda, número de VPCs, requisições por segundo de uma API. Uma quota atingida causa falhas iguais a uma pane: o Auto Scaling **não consegue** lançar instâncias, a Lambda **retorna throttling**, a migração **para no meio**.
+
+- **Service Quotas** é o serviço que **centraliza** as quotas: mostra o valor aplicado, o padrão e o **uso atual** de muitas delas.
+- **Alarmes de uso:** muitas quotas publicam a utilização no **CloudWatch** (namespace `AWS/Usage`), permitindo alarmes como "uso de vCPU acima de 80% da quota".
+- **Pedidos de aumento:** pelo console ou pela API (`RequestServiceQuotaIncrease`), que pode ser **automatizada**. Pedidos grandes levam tempo, então devem ser feitos **antes** de eventos de escala, migrações e da ativação de uma Region de DR.
+- **Quota request templates:** com o **Organizations**, um template aplica pedidos de aumento **automaticamente** em toda **conta nova** criada.
+- **DR:** as quotas são **por Region**. A Region de DR precisa das **mesmas quotas** da principal, senão o failover falha por falta de capacidade.
+- **Trusted Advisor** também alerta quando uma quota está perto do limite.
+
+[↑ Índice](#índice)
+
+### Dicas para a prova
+
+- "A aplicação precisa aguentar a **perda de uma AZ sem escalar**" → **estabilidade estática** (capacidade pré-provisionada nas AZs restantes).
+- "Limitar o **blast radius** de falhas e de deploys ruins em um sistema muito grande" → **arquitetura em células**.
+- "Durante um pico, o sistema fica lento para **todos**" → **load shedding** / throttling.
+- "Auto Scaling ou failover falhou por **limite da conta**" → **Service Quotas**: alarme no uso (`AWS/Usage`) e aumento **antecipado**, inclusive na **Region de DR**.
+- "Contas novas devem nascer com **quotas maiores**" → **quota request templates** no Organizations.
 
 [↑ Índice](#índice)
 
@@ -3681,5 +3821,18 @@ Resumo das comparações que mais aparecem nas questões. Os detalhes estão nas
 | Dispositivos da operadora alcançando a Wavelength Zone | [Carrier gateway + carrier IP](#como-funciona-o-wavelength) |
 | O que fica na borda e o que fica na região | [Arquitetura dividida](#padrão-de-arquitetura-dividir-entre-a-borda-e-a-região) |
 | Local sem conexão | [Família Snow](#outposts-e-as-outras-opções-de-borda-e-híbridas) |
+
+[↑ Índice](#índice)
+
+### Multi-tenant e resiliência
+
+| Pergunta do cenário | Solução |
+|---|---|
+| Isolamento máximo por cliente ou menor custo com muitos clientes | [Silo, pool e bridge](#modelos-de-isolamento-silo-pool-e-bridge) |
+| Garantir que um tenant não leia dados de outro | [ABAC, LeadingKeys, RLS](#isolamento-em-cada-camada) |
+| Tenant grande degradando os outros | [Noisy neighbor](#noisy-neighbor-escala-e-custo-por-tenant) |
+| Sobreviver à perda de uma AZ sem escalar; limitar blast radius | [Padrões de arquitetura](#padrões-de-arquitetura) |
+| Escala ou failover bloqueados por limite da conta | [Service Quotas](#service-quotas) |
+| Imagens vulneráveis ou acúmulo de imagens antigas no ECR | [Amazon ECR](#amazon-ecr-elastic-container-registry) |
 
 [↑ Índice](#índice)

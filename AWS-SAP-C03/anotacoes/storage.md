@@ -1,6 +1,6 @@
 ---
 titulo: Storage
-certificacao: AWS Certified Solutions Architect - Professional (SAP-C02)
+certificacao: AWS Certified Solutions Architect - Professional (SAP-C03)
 servicos:
   - Amazon EBS
   - Amazon Data Lifecycle Manager
@@ -8,26 +8,28 @@ servicos:
   - Amazon EFS
   - Amazon FSx
   - AWS DataSync
+  - AWS Data Transfer Terminal
   - AWS Data Exchange
   - AWS Transfer Family
   - Amazon S3
 criado-em: 2026-11-16
-atualizado-em: 2026-11-19
+atualizado-em: 2026-12-01
 revisoes: []           # ex.: [2026-08-30, 2026-09-13]
-tags: [sap-c02, storage, backup, data-transfer, data-sharing]
+tags: [sap-c03, storage, backup, data-transfer, data-sharing]
 ---
 
 # Storage
 
 > **Escopo:** armazenamento na AWS em bloco (EBS), arquivos (EFS e a família FSx) e objetos (S3), com backup, replicação e criptografia, e os serviços de transferência e compartilhamento de dados (DataSync, Data Exchange e Transfer Family).
 >
-> **Por que cai na prova:** a SAP-C02 cobra a escolha do **storage certo** para cada carga (protocolo, clientes, desempenho, durabilidade), o **menor custo** com classes de armazenamento e lifecycle, a **proteção e o DR** (snapshots, versionamento, replicação entre regiões e contas, AWS Backup) e a **migração** de dados on-premises com a ferramenta adequada (DataSync, Snowball, Transfer Family, Storage Gateway).
+> **Por que cai na prova:** a SAP-C03 cobra a escolha do **storage certo** para cada carga (protocolo, clientes, desempenho, durabilidade), o **menor custo** com classes de armazenamento e lifecycle, a **proteção e o DR** (snapshots, versionamento, replicação entre regiões e contas, AWS Backup) e a **migração** de dados on-premises com a ferramenta adequada (DataSync, Snowball, Transfer Family, Storage Gateway).
 
 ## Índice
 
 - **Block storage:** [Amazon EBS](#amazon-elastic-block-store-ebs)
 - **File storage:** [Amazon EFS](#amazon-elastic-file-system-efs) · [Amazon FSx](#amazon-fsx)
 - **Object storage:** [Amazon S3](#amazon-simple-storage-service-s3)
+- **Backup:** [AWS Backup](#aws-backup)
 - **Transferência e compartilhamento de dados:** [AWS DataSync](#aws-datasync) · [AWS Data Exchange](#aws-data-exchange) · [AWS Transfer Family](#aws-transfer-family)
 - **Revisão:** [Qual serviço usar](#revisão-qual-serviço-usar)
 
@@ -128,6 +130,9 @@ Um **snapshot** é uma **cópia de um volume em um momento** (*point-in-time*), 
 
 - **Snapshot Archive:** move snapshots raramente acessados para um nível de arquivamento **até 75% mais barato**, com **retenção mínima de 90 dias** e **restauração de 24 a 72 horas**. É usado para retenção de longo prazo por compliance.
 - **Recycle Bin:** snapshots (e AMIs) apagados vão para uma **lixeira** por um período definido em **regras de retenção**, e podem ser recuperados. Protege contra exclusão acidental ou maliciosa.
+- **EBS snapshot lock:** **trava** um snapshot para que ele **não possa ser apagado** até uma data ou por uma duração definida (modelo WORM, o mesmo conceito do S3 Object Lock). Protege contra **ransomware** e exclusão maliciosa e atende retenção regulatória. Dois modos:
+  - **governance:** usuários com permissão IAM específica podem desbloquear ou mudar a trava. Serve para testar a configuração;
+  - **compliance:** opcionalmente com um **cooling-off period** de 1 a 72 horas, durante o qual ainda dá para ajustar ou desfazer. Depois disso, **ninguém** (nem o root) consegue desbloquear, encurtar a trava ou apagar o snapshot; a duração só pode ser **estendida**. A única forma de apagar antes do prazo é **fechar a conta**.
 - **Data Lifecycle Manager (DLM):** **políticas** que criam, retêm e apagam snapshots automaticamente por tags, com cópia entre regiões e contas. É a automação **nativa e gratuita** do EBS.
 - **AWS Backup:** backup **centralizado** de vários serviços (EBS, EC2, RDS, EFS, DynamoDB...), com planos, cópia entre regiões e **entre contas** via Organizations, e **Vault Lock**, que torna os backups **imutáveis** (WORM). É a resposta quando o cenário fala em **governança e compliance multi-conta**.
 
@@ -185,6 +190,7 @@ Como o EBS fica **em uma AZ**, a disponibilidade além da AZ é responsabilidade
 - "Volumes restaurados de snapshot estão **lentos** no início" → **Fast Snapshot Restore** (ou inicializar os blocos).
 - "Automatizar snapshots com retenção e cópia entre regiões" → **Data Lifecycle Manager**. "Backup **centralizado** de vários serviços e contas, com backups **imutáveis**" → **AWS Backup** (+ Vault Lock).
 - "Retenção de snapshots por anos ao menor custo" → **Snapshot Archive**. "Proteger contra exclusão acidental de snapshots" → **Recycle Bin**.
+- "Snapshots **imutáveis**, que nem um administrador comprometido consegue apagar" → **EBS snapshot lock** em modo **compliance** (ou AWS Backup com **Vault Lock**, se a gestão for centralizada).
 - "Garantir que todo volume novo seja criptografado" → **EBS encryption by default** (por região).
 - "Criptografar um volume existente" ou "trocar a chave KMS" → snapshot → **copy-snapshot com criptografia** → novo volume.
 - "Compartilhar snapshot criptografado com outra conta" → **customer managed KMS key** + key policy liberando a conta (não a chave `aws/ebs`).
@@ -816,6 +822,58 @@ O custo do S3 tem cinco componentes:
 
 [↑ Índice](#índice)
 
+## AWS Backup
+
+### Contexto: backup em dezenas de contas
+
+Cada serviço tem o próprio mecanismo de backup: snapshots do EBS, snapshots do RDS, PITR do DynamoDB, backups do EFS. Em uma conta, isso é administrável. Em uma **organização com dezenas ou centenas de contas**, surgem perguntas que nenhum serviço isolado responde:
+
+- todos os recursos de produção **têm backup**?
+- os backups seguem a **mesma política** de frequência e retenção?
+- existe uma cópia **fora da conta** de produção, caso ela seja comprometida?
+- consigo **provar** isso ao auditor?
+
+O **AWS Backup** centraliza essas respostas: um serviço único de backup para EC2, EBS, RDS, Aurora, DynamoDB, EFS, FSx, S3, Redshift, DocumentDB, Neptune, Storage Gateway e outros.
+
+[↑ Índice](#índice)
+
+### Componentes
+
+- **Backup plan:** a política. Define **frequência** (ex: diário às 2h), **janela**, **retenção**, transição para **cold storage** e **regras de cópia** (para outra Region e/ou outra conta).
+- **Resource assignment:** quais recursos o plano protege, normalmente por **tags** (ex: `backup=diario`). Recurso novo com a tag entra no plano automaticamente.
+- **Backup vault:** o "cofre" onde os recovery points ficam, criptografado com **KMS**, com **access policy** própria (resource-based policy).
+- **Recovery point:** cada backup feito.
+
+[↑ Índice](#índice)
+
+### Backup em nível de organização
+
+- **Backup policies do Organizations:** um tipo de **política de organização** (como as SCPs) que define backup plans e é **anexada a OUs ou contas**. Cada conta passa a ter o plano **automaticamente**, e os administradores locais **não conseguem alterá-lo**.
+- **Admin delegado:** uma conta-membro (ex: a conta de backup ou de segurança) recebe a administração do AWS Backup, sem usar a conta de gerenciamento.
+- **Monitoramento cross-account:** a visão central mostra jobs de backup, cópia e restauração de **todas as contas**.
+- **Cópia cross-account:** a regra de cópia envia os recovery points para um vault de **outra conta** da organização (ex: conta de backup isolada), que pode estar em **outra Region**. Se a conta de produção for comprometida, a cópia continua segura.
+- **Vault Lock:** torna o vault **WORM**: ninguém consegue apagar os recovery points nem encurtar a retenção.
+  - **governance:** pode ser removido por quem tem permissão IAM específica;
+  - **compliance:** após um período de carência de no mínimo **72 horas**, fica **imutável**, nem o root consegue remover.
+- **Logically air-gapped vault:** vault especial, **travado em compliance** por padrão e criptografado com chave gerenciada pela AWS, que pode ser **compartilhado via RAM** com uma conta de recuperação. Se a conta original for perdida, a restauração é feita a partir da outra conta, sem precisar copiar os dados antes.
+- **Backup Audit Manager:** **frameworks** de controles (ex: "todos os recursos têm backup", "retenção mínima de 35 dias", "cópia em outra Region") com **relatórios** para auditoria.
+- **Restore testing:** testes de restauração **agendados e automáticos**, que validam se os backups funcionam e medem o tempo de restauração (base para comprovar o **RTO**).
+
+![Diagrama AWS Backup - políticas da organização, cópia cross-account e vault lock](./img/aws-backup/aws-backup-01.png)
+
+[↑ Índice](#índice)
+
+### Dicas para a prova
+
+- "Política de backup **padronizada e obrigatória** em todas as contas" → **backup policies** do Organizations + admin delegado do AWS Backup.
+- "Backups precisam sobreviver ao **comprometimento da conta** de produção" → **cópia cross-account** para uma conta de backup isolada + **Vault Lock** (compliance).
+- "Recuperar mesmo se a conta inteira for perdida, **sem copiar antes**" → **logically air-gapped vault** compartilhado via RAM.
+- "**Provar** ao auditor que os backups seguem a política" → **Backup Audit Manager**.
+- "Validar periodicamente que os backups **restauram** e em quanto tempo" → **restore testing**.
+- "Só snapshots de EBS, automação simples e gratuita" → **Data Lifecycle Manager**, não AWS Backup.
+
+[↑ Índice](#índice)
+
 ## AWS DataSync
 
 ### Contexto: mover dados para a AWS
@@ -969,6 +1027,7 @@ O DataSync também move dados **dentro da AWS**, sem agente na maioria dos casos
 |---|---|---|
 | **AWS DataSync** | Cópia **online**, única ou **agendada**, de arquivos e objetos para, de ou entre S3, EFS e FSx | "migrar NAS", "sincronizar", "verificar integridade", "preservar permissões", "limitar banda" |
 | **AWS Snowball Edge** | Transferência **offline** em dispositivo físico, quando a rede é lenta ou inexistente | "pouca banda", "levaria semanas", "petabytes", "local remoto sem conexão" |
+| **AWS Data Transfer Terminal** | O time leva os **próprios discos** a uma instalação física da AWS e faz upload em uma conexão de altíssima velocidade | "dados já estão em discos/mídias", "upload em horas, não semanas", "perto de uma cidade com terminal" |
 | **AWS Storage Gateway** | Acesso **híbrido contínuo**: aplicações on-premises continuam usando NFS/SMB/iSCSI com **cache local**, e os dados ficam no S3 | "manter acesso on-premises", "cache local", "backup em fita virtual" |
 | **AWS Transfer Family** | **Parceiros** e sistemas legados enviam arquivos por **SFTP, FTPS, FTP ou AS2** para o S3 ou o EFS | "parceiros", "SFTP", "sem mudar o processo de envio" |
 | **S3 Replication** | Cópia **contínua** e assíncrona de objetos **S3 → S3** | "toda nova versão", "outra região", "RPO de 15 min" (RTC) |
@@ -978,6 +1037,15 @@ O DataSync também move dados **dentro da AWS**, sem agente na maioria dos casos
 ![Diagrama DataSync - Como levar os dados para a AWS](./img/aws-datasync/aws-datasync-04.png)
 
 **Calculando se a rede basta:** 100 TB em um link de **1 Gbps** com uso total levam cerca de **9 a 10 dias** (100 × 8.000 Gb ÷ 1 Gbps ≈ 800.000 s). Se o prazo é menor, ou se o link não pode ser usado inteiro, a resposta tende a ser **Snowball**. Um padrão comum combina os dois: **Snowball** leva a **carga inicial**, e o **DataSync** sincroniza as **mudanças incrementais** até o cutover.
+
+**AWS Data Transfer Terminal:** lançado no fim de 2024, é um **local físico** (em cidades como Los Angeles, Nova York, Bay Area e Munique, com novas unidades em 2026) com conexão de alta velocidade à rede da AWS:
+
+- o cliente **reserva um horário** pelo console (até 24 horas por reserva);
+- leva os **próprios dispositivos de armazenamento** (discos, mídias de câmeras, arrays) e faz o **upload** para o S3 ou outros endpoints da AWS;
+- a AWS **não manuseia** os dados nem os equipamentos;
+- a cobrança é **por hora de porta** reservada, sem cobrança por GB ao enviar para Regions do mesmo continente.
+
+Diferença para o **Snowball**: no Snowball, a AWS **envia um dispositivo** que viaja de ida e volta (dias). No Data Transfer Terminal, os dados **já estão** em mídias do cliente, e alguém **leva** essas mídias até o terminal para subir tudo em **horas**. Casos típicos: produtoras de vídeo com terabytes de filmagens, veículos autônomos com dados de sensores, levantamentos geoespaciais.
 
 > **Obs:** o **AWS DataSync Discovery**, que analisava o storage on-premises para recomendar o destino na AWS, foi descontinuado. Em questões antigas, ele aparece como resposta para "avaliar o storage on-premises antes da migração".
 
@@ -998,6 +1066,7 @@ O DataSync também move dados **dentro da AWS**, sem agente na maioria dos casos
 - "Aplicações on-premises **continuam** acessando os arquivos" → **Storage Gateway**, não DataSync.
 - "Parceiros enviam arquivos por **SFTP**" → **Transfer Family**, não DataSync.
 - "Dezenas de TB, **link lento**, prazo curto" → **Snowball Edge**.
+- "Os dados **já estão em discos** do cliente e precisam chegar à AWS **em horas**, perto de um terminal" → **AWS Data Transfer Terminal**.
 
 [↑ Índice](#índice)
 
@@ -1272,6 +1341,17 @@ Resumo das comparações que mais aparecem nas questões. Os detalhes estão nas
 | Snapshots automáticos vs. backup centralizado multi-conta | [DLM vs. AWS Backup](#snapshots) |
 | Criptografar volume existente / todo volume novo | [Snapshot + cópia / encryption by default](#criptografia) |
 | Snapshot criptografado para outra conta | [Customer managed key](#criptografia) |
+| Snapshot imutável contra ransomware | [EBS snapshot lock](#snapshots) |
+
+[↑ Índice](#índice)
+
+### Backup centralizado (AWS Backup)
+
+| Pergunta do cenário | Solução |
+|---|---|
+| Mesma política de backup em todas as contas | [Backup policies + admin delegado](#backup-em-nível-de-organização) |
+| Backup que sobrevive à conta comprometida | [Cópia cross-account + Vault Lock](#backup-em-nível-de-organização) |
+| Evidência de compliance e teste de restauração | [Backup Audit Manager / restore testing](#backup-em-nível-de-organização) |
 
 [↑ Índice](#índice)
 
@@ -1334,6 +1414,7 @@ Resumo das comparações que mais aparecem nas questões. Os detalhes estão nas
 | Copiar bucket ou file system para outra conta | [Transferências entre contas](#transferências-entre-serviços-e-contas-da-aws) |
 | Auditar a migração | [Task reports](#monitoramento-e-custo-do-datasync) |
 | DataSync, Snowball, Storage Gateway, Transfer Family ou S3 Replication? | [Comparação](#datasync-vs-outras-opções-de-transferência) |
+| Dados já em discos do cliente, upload em horas | [Data Transfer Terminal](#datasync-vs-outras-opções-de-transferência) |
 
 [↑ Índice](#índice)
 
