@@ -48,7 +48,7 @@ tags: [sap-c03, monitoring, observability, cloudwatch, metrics, alarms, dashboar
 - **Ver também:** [Amazon EventBridge](service-communication.md#amazon-eventbridge) · [AWS CloudTrail](security.md#aws-cloudtrail) · [AWS Config](security.md#aws-config) · [Amazon GuardDuty](security.md#amazon-guardduty) · [AWS Security Hub](security.md#aws-security-hub) · [VPC Flow Logs](vpc.md#vpc-flow-logs) · [Amazon Data Firehose](data-engineering.md#amazon-data-firehose) · [Amazon Athena](data-engineering.md#amazon-athena) · [Amazon OpenSearch Service](databases.md#amazon-opensearch-service)
 - **Revisão:** [Qual serviço usar](#revisão-qual-serviço-usar)
 
-> **Mapa mental:** <!-- TODO: link do NotebookLM -->
+> **Mapa mental:** [visão geral dos temas no NotebookLM](https://notebooklm.link.google/wpS0vXCgRNXG) (requer login no Google).
 
 ## Fundamentos de observabilidade
 
